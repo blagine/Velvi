@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from dataclasses import replace
@@ -15,14 +16,17 @@ from .audio_player import EarconPlayer, SegmentAudioPlayer
 from .config import SETTINGS_PATH, ReaderSettings, format_trigger_label, load_settings, save_settings
 from .screen_locator import (
     LocateResult,
+    PassageContext,
     capture_window_image,
     get_foreground_root_hwnd,
     get_window_logical_rect,
     is_window_valid_and_visible,
     locate_segments_in_image,
+    scroll_dragging,
+    scroll_input_busy,
     send_smooth_scroll,
 )
-from .scroll_tracker import ScrollTracker
+from .scroll_tracker import PageFollow, ScrollTracker, WheelGlide
 from .startup import set_startup_enabled
 from .text_capture import capture_selected_text
 from .text_segments import TextSegment, segment_text
@@ -50,7 +54,7 @@ class ReaderController(QObject):
     _sig_captured_text = Signal(str)
     _sig_synth_error = Signal(int, str)
     _sig_playback_finished = Signal()
-    _sig_scroll_activity = Signal()
+    _sig_scroll_activity = Signal(int)
     _sig_word_click_seek = Signal(int, int)
     _sig_locate_done = Signal(int, int, object)  # (session_id, locate_seq, (result, tracker))
 
@@ -76,6 +80,7 @@ class ReaderController(QObject):
         self._session_counter = 0
         self._locate_seq = 0
         self._active_session: SynthesisSession | None = None
+        self._voice_to_remember: str | None = None
         self._active_segments: list[TextSegment] = []
         self._flat_index_map: dict[tuple[int, int], int] = {}
         self._ui_active = False
@@ -100,6 +105,10 @@ class ReaderController(QObject):
         self._manual_scroll_until: float = 0.0
         self._last_auto_scroll_ts: float = 0.0
         self._fruitless_auto_scrolls: int = 0
+        self._follow = PageFollow()
+        self._glide: WheelGlide | None = None
+        self._passage_context: PassageContext | None = None
+        self._drag_y: float | None = None
         self._locating: bool = False
         self._tracker: ScrollTracker | None = None
         self._check_motion_at = 0.0
@@ -205,7 +214,7 @@ class ReaderController(QObject):
             read_trigger=self.settings.read_trigger,
             pause_trigger=self.settings.pause_trigger,
             read_swallow_mode=self.settings.read_swallow_mode,
-            on_scroll_activity=lambda: self._sig_scroll_activity.emit(),
+            on_scroll_activity=self._sig_scroll_activity.emit,
             check_word_click_fn=self._hit_test_word_phys,
             on_word_click_seek=lambda si, wi: self._sig_word_click_seek.emit(si, wi),
         )
@@ -226,6 +235,8 @@ class ReaderController(QObject):
             self.settings.read_swallow_mode,
             self.settings.follow_style,
         )
+        log.info("Smooth page centering loaded (auto-scroll=%s, return delay=%.1fs).",
+                 self.settings.auto_scroll, self.settings.scroll_return_delay)
         self._preload_engine_async()
         if not SETTINGS_PATH.is_file():
             self._show_welcome()
@@ -408,6 +419,9 @@ class ReaderController(QObject):
                 fi += 1
 
         self._reset_mapping()
+        self._follow = PageFollow()
+        self._passage_context = None
+        self._drag_y = None
         self._auto_reference = None
         self._retry_empty = 0
         self._last_auto_scroll_ts = 0.0
@@ -452,6 +466,8 @@ class ReaderController(QObject):
         self._begin_synthesis()
 
     def _begin_synthesis(self):
+        # Preloading, cloning and Settings previews never enter the reading history.
+        self._voice_to_remember = self.engine.voice_source
         session = SynthesisSession(
             engine=self.engine,
             session_id=self._session_counter,
@@ -467,6 +483,7 @@ class ReaderController(QObject):
         session.start()
 
     def _replace_reading_voice(self):
+        self._voice_to_remember = None
         # Saving a voice invalidates every cached clip, including replay and
         # speed-adjusted audio. An old worker may still be aligning its last
         # sentence, so give the replacement independent word timings.
@@ -485,6 +502,7 @@ class ReaderController(QObject):
         self._pending_cursor = self._selection_hint
 
     def stop_reading(self, play_earcon: bool = False) -> None:
+        self._voice_to_remember = None
         if play_earcon and self._ui_active:
             self.earcons.play_stop()
         if self._active_session is not None:
@@ -496,6 +514,7 @@ class ReaderController(QObject):
         self._ui_active = False
         self._ui_timer.stop()
         self._active_segments = []
+        self._passage_context = None
         self._flat_index_map.clear()
         self._reset_mapping()
         self.blob.dismiss()
@@ -514,6 +533,9 @@ class ReaderController(QObject):
     def _suspend_follow(self) -> None:
         # Invalidate outstanding OCR as well as the pixels and mouse hook.
         self._reset_mapping()
+        self._drag_y = None
+        self._auto_reference = None
+        self._fruitless_auto_scrolls = 0
         self.inplace_overlay.hide()
         self.popup_overlay.hide()
 
@@ -569,6 +591,7 @@ class ReaderController(QObject):
         return None
 
     def _reset_mapping(self) -> None:
+        self._glide = None
         self._locate_seq += 1
         self._locating = False
         self._tracker = None
@@ -579,22 +602,88 @@ class ReaderController(QObject):
         self._clear_hit_snapshot()
         self.inplace_overlay.clear_rects()
 
-    def _scroll_started(self) -> None:
+    def _scroll_started(self, glide: WheelGlide | None = None) -> None:
         # Hide both the spoken word and hover outline. A previous lock is
         # only a hint for matching duplicate passages after scrolling stops.
         origin = self._tracker or self._scroll_origin
         self._reset_mapping()
         self._scroll_origin = origin
         self._retry_empty = 0
-        self._relocate_timer.start(180)
+        self._glide = glide
+        if glide is None:
+            self._relocate_timer.start(180)
 
-    def _on_manual_scroll(self) -> None:
+    def _advance_glide(self, now: float, cursor: QPointF, snap: dict) -> None:
+        glide = self._glide
+        if glide is None:
+            return
+        follow = self._follow
+        if snap["state"] == "playing" and self.settings.auto_scroll and self._host_rect is not None and follow.anchor is not None:
+            origin = self._scroll_origin
+            key = (snap["active_seg"], snap["active_word"])
+            rect = origin.result.word_rects.get(key) if origin else None
+            reached = False
+            if (glide.recovering and rect is not None and abs(glide.total) > 360
+                    and glide.delivered and now >= glide.next_sample and len(origin.samples) >= 3):
+                # Some of the manual wheel input can be lost against a page
+                # boundary. Brake when the original glyphs reach the midpoint.
+                glide.next_sample = now + 0.065
+                cap = capture_window_image(self._host_hwnd)
+                shift = origin.measure(cap) if cap else None
+                if shift is not None:
+                    remaining = self._host_rect.center().y() - rect.center().y() - shift / origin.scale
+                    reached = (remaining if glide.total > 0 else -remaining) <= rect.height()
+            if not reached and glide.delivered != glide.total:
+                delta = glide.advance(now)
+                if not delta:
+                    return
+                if send_smooth_scroll(self._host_hwnd, self._host_rect, delta, cursor, follow.anchor, glide.native):
+                    glide.delivered += delta
+                    if glide.delivered != glide.total:
+                        return
+                    if (not glide.prior and not glide.recovering and not glide.whole_ticks
+                            and abs(glide.total) >= 100 and rect is not None):
+                        glide.next_sample = now + 0.025
+                        return
+            elif not reached and rect is not None:
+                # Two matching observations distinguish a short wheel response
+                # from a browser that is still animating the final inputs.
+                if now < glide.next_sample:
+                    return
+                cap = capture_window_image(self._host_hwnd)
+                shift = origin.measure(cap) if cap else None
+                if shift is not None:
+                    if glide.last_shift is None:
+                        glide.last_shift = shift
+                        glide.next_sample = now + 0.03
+                        return
+                    if abs(shift - glide.last_shift) <= 1:
+                        moved = shift / origin.scale
+                        remaining = self._host_rect.center().y() - rect.center().y() - moved
+                        if glide.finish_centering(now, moved, remaining):
+                            return
+        # The input stopped, was interrupted, or the host rejected it. Only
+        # re-read after the gesture, never between its individual wheel events.
+        self._glide = None
+        if glide.prior + glide.delivered:
+            follow.sent(glide.prior + glide.delivered, glide.recovering)
+            self._fruitless_auto_scrolls += 1
+        else:
+            self._auto_reference = None
+        self._relocate_timer.start(120)
+
+    def _on_manual_scroll(self, wheel: int = 0) -> None:
         if (not self._ui_active or self.settings.follow_style != "on_screen"
                 or self.settings.highlight_mode == "off" or self._settings_visible()
                 or get_foreground_root_hwnd() != self._host_hwnd):
             return
         now = time.monotonic()
-        self._manual_scroll_until = now + 4.0
+        if self.settings.auto_scroll and now >= self._manual_scroll_until:
+            log.info("Manual scroll. Follow resumes %.1fs after last input.", self.settings.scroll_return_delay)
+        self._manual_scroll_until = now + self.settings.scroll_return_delay
+        if self._glide and self._glide.recovering and self._glide.delivered:
+            self._follow.sent(self._glide.delivered, recovering=True)
+        self._follow.manual(wheel)
         self._fruitless_auto_scrolls = 0
         self._auto_reference = None
         self._scroll_started()
@@ -606,11 +695,19 @@ class ReaderController(QObject):
         # Also detect unhooked movement such as a scrollbar drag.
         self._check_motion_at = now + 0.15
         capture = capture_window_image(self._host_hwnd)
-        if not capture or tracker.measure(capture) != 0:
-            self._on_manual_scroll()
+        movement = tracker.measure(capture) if capture else None
+        if movement != 0:
+            estimate = round(120 * movement / (tracker.scale * self._follow.pixels_per_tick)) if movement else 0
+            self._on_manual_scroll(estimate)
 
     def _apply_mapping(self, res: LocateResult) -> None:
+        if self._passage_context is None:
+            self._passage_context = res.context
         self._word_rects_logical = dict(res.word_rects)
+        if res.word_rects:
+            midpoint = res.host_rect.center().y()
+            nearest = min(res.word_rects.values(), key=lambda rect: abs(rect.center().y() - midpoint))
+            self._follow.anchor = nearest.center()
         self._min_flat_idx = res.min_flat_idx
         self._max_flat_idx = res.max_flat_idx
         self.inplace_overlay.set_word_rects(res.word_rects, res.host_rect)
@@ -624,6 +721,7 @@ class ReaderController(QObject):
             or self._settings_visible()
             or not self._host_hwnd
             or self._locating
+            or self._glide is not None
             or self._relocate_timer.isActive()
             or not is_window_valid_and_visible(self._host_hwnd)
         ):
@@ -668,6 +766,7 @@ class ReaderController(QObject):
         raw, img_w, img_h, host_rect, dpr, phys_origin = cap_tuple
         self._host_rect = QRectF(host_rect)
         segs = list(self._active_segments)
+        original = self._passage_context
 
         def worker() -> None:
             try:
@@ -681,6 +780,7 @@ class ReaderController(QObject):
                     phys_origin=phys_origin,
                     cursor_hint=cursor_hint,
                     expected_flat_idx=expected_flat_idx,
+                    original=original,
                 )
                 tracker = ScrollTracker(res, cap_tuple) if res.word_rects else None
             except Exception as exc:
@@ -709,18 +809,23 @@ class ReaderController(QObject):
             # boxes or enable click-to-seek until a fresh frame agrees with OCR.
             cap = capture_window_image(self._host_hwnd)
             if not cap or self._tracker.measure(cap) != 0:
+                if self._manual_scroll_until > time.monotonic() and self._auto_reference is None:
+                    self._manual_scroll_until = time.monotonic() + self.settings.scroll_return_delay
                 self._scroll_started()
                 return
             self._scroll_origin = None
             self._check_motion_at = time.monotonic() + 0.15
             self._retry_empty = 0
-            if self._auto_reference:
-                # Count actual progress, not another successful read of the
-                # very same page at the end of a document.
-                common = self._auto_reference.keys() & res.word_rects.keys()
-                if not common or any(abs(self._auto_reference[k].y() - res.word_rects[k].y()) > 5 for k in common):
-                    self._fruitless_auto_scrolls = 0
-                self._auto_reference = None
+            moved = self._follow.observe(res.word_rects, self._auto_reference)
+            if self._auto_reference is not None:
+                if not self._auto_reference:
+                    log.info("Auto-scroll found the passage again.")
+                elif not moved:
+                    log.info("Auto-scroll found no movement (attempt %d, delta %d).",
+                             self._fruitless_auto_scrolls, self._follow.last_delta)
+            if moved:
+                self._fruitless_auto_scrolls = 0
+            self._auto_reference = None
             snap = self.player.get_timeline()
             if snap.get("state") == "finished":
                 self._suspend_follow()
@@ -737,8 +842,11 @@ class ReaderController(QObject):
                 res.max_flat_idx,
             )
         else:
+            origin = self._scroll_origin
             self._reset_mapping()
-            if self._retry_empty < 2:
+            if self._follow.return_delta:
+                self._scroll_origin = origin
+            if self._retry_empty < 2 and not (self.settings.auto_scroll and self._follow.return_delta):
                 self._retry_empty += 1
                 self._relocate_timer.start(350)
 
@@ -784,6 +892,7 @@ class ReaderController(QObject):
 
     def _restart_follow(self) -> None:
         self._suspend_follow()
+        self._follow = PageFollow()
         self._pending_cursor = self._selection_hint
         self._retry_empty = self._fruitless_auto_scrolls = 0
         self._last_auto_scroll_ts = self._manual_scroll_until = 0.0
@@ -860,6 +969,8 @@ class ReaderController(QObject):
     def _set_auto_scroll(self, enabled: bool) -> None:
         self.settings.auto_scroll = bool(enabled)
         self._fruitless_auto_scrolls = 0
+        if enabled and self._ui_active and not self._word_rects_logical:
+            self._trigger_relocate()
         save_settings(self.settings)
         self.tray.sync_preferences(
             self.settings.highlight_mode,
@@ -950,6 +1061,7 @@ class ReaderController(QObject):
             normalizer_mode=norm_mode,
         )
         dlg.settings_saved.connect(self._apply_settings)
+        dlg.voice_deleted.connect(self._forget_voice)
         dlg.set_engine_loading(self._engine_loading)
         dlg.reload_engine_requested.connect(self._preload_engine_async)
         dlg.finished.connect(self._sync_active_overlay_visibility)
@@ -958,6 +1070,21 @@ class ReaderController(QObject):
         dlg.show()
         dlg.raise_()
         dlg.activateWindow()
+
+    def _forget_voice(self, source: str) -> None:
+        if self._voice_to_remember and os.path.normcase(self._voice_to_remember) == os.path.normcase(source):
+            self._voice_to_remember = None
+        self.settings.forget_voice(source)
+        self._schedule_slider_save()
+
+    def _remember_playback_voice(self, snap: dict) -> None:
+        if not self._voice_to_remember or not snap.get("speech_started"):
+            return
+        source, self._voice_to_remember = self._voice_to_remember, None
+        if self.settings.remember_voice(source):
+            self._schedule_slider_save()
+            if self._settings_visible():
+                self._settings_dlg.set_recent_voices(self.settings.recent_voices)
 
     def _apply_settings(self, updated: ReaderSettings, engine_reload_needed: bool) -> None:
         voice_changed = updated.voice != self.settings.voice
@@ -1002,6 +1129,7 @@ class ReaderController(QObject):
         self._last_tick_ts = now
 
         snap = self.player.get_timeline()
+        self._remember_playback_voice(snap)
         self.tray.sync_playback(snap["state"])
         rms, bands = self.player.get_visualizer_frame()
 
@@ -1045,6 +1173,7 @@ class ReaderController(QObject):
         fg = get_foreground_root_hwnd()
         host_visible = fg == self._host_hwnd and is_window_valid_and_visible(self._host_hwnd)
         if not host_visible:
+            self._drag_y = None
             if self.inplace_overlay.isVisible():
                 self.inplace_overlay.hide()
                 self._reset_mapping()
@@ -1065,11 +1194,29 @@ class ReaderController(QObject):
                 or abs(new_rect.height() - self._host_rect.height()) > 3
             ):
                 self._host_rect = new_rect
+                self._follow = PageFollow()
+                self._auto_reference = None
+                self._fruitless_auto_scrolls = 0
                 self._reset_mapping()
                 self._relocate_timer.start(120)
 
-        if fg == self._host_hwnd:
-            self._check_motion(now)
+        cursor = QPointF(QCursor.pos())
+        # Dragging a scrollbar need not produce a wheel event. Keep renewing
+        # the grace period until release, including when the text is gone.
+        if scroll_dragging():
+            if self._drag_y is None:
+                self._drag_y = cursor.y()
+        elif self._drag_y is not None:
+            travel = cursor.y() - self._drag_y
+            self._drag_y = None
+            if abs(travel) > 6 and not self._word_rects_logical and self._follow.anchor is not None:
+                self._on_manual_scroll(-2400 if travel > 0 else 2400)
+            elif now < self._manual_scroll_until:
+                self._manual_scroll_until = now + self.settings.scroll_return_delay
+        self._check_motion(now)
+        if self._glide is not None:
+            self._advance_glide(now, cursor, snap)
+            return
 
         active_seg = snap["active_seg"]
         active_word = snap["active_word"]
@@ -1077,7 +1224,6 @@ class ReaderController(QObject):
         self.inplace_overlay.tick(dt)
 
         # Update hover-to-seek highlight directly on the real page
-        cursor = QPointF(QCursor.pos())
         hovered_key: tuple[int, int] | None = None
         if not self.blob.geometry().contains(cursor.toPoint()):
             for key, r in self._word_rects_logical.items():
@@ -1093,31 +1239,34 @@ class ReaderController(QObject):
             and fg == self._host_hwnd
             and not self._locating
             and not self._relocate_timer.isActive()
-            and not self.blob.geometry().contains(cursor.toPoint())
             and active_word >= 0
             and now >= self._manual_scroll_until
-            and now - self._last_auto_scroll_ts >= 0.50
+            and now - self._last_auto_scroll_ts >= 0.15
             and self._host_rect is not None
-            and self._fruitless_auto_scrolls < 2
         ):
-            active_flat = self._flat_index_map.get((active_seg, active_word))
-            delta = 0
-            if active_flat is not None and self._min_flat_idx is not None and active_flat < self._min_flat_idx:
-                delta = 240  # Scroll UP (e.g. dragged selection downward from top)
-            elif active_flat is not None and self._max_flat_idx is not None and active_flat > self._max_flat_idx:
-                delta = -240  # Scroll DOWN
-            else:
-                ar = self._word_rects_logical.get((active_seg, active_word))
-                if (ar is not None and self._max_flat_idx is not None
-                        and self._max_flat_idx < len(self._flat_index_map) - 1
-                        and ar.bottom() > self._host_rect.bottom() - self._host_rect.height() * 0.14):
-                    delta = -120
-            if delta != 0:
-                if send_smooth_scroll(self._host_hwnd, self._host_rect, delta, cursor):
-                    self._last_auto_scroll_ts = now
-                    self._fruitless_auto_scrolls += 1
-                    self._auto_reference = dict(self._word_rects_logical)
-                    self._scroll_started()
+            key = (active_seg, active_word)
+            follow = self._follow
+            delta = follow.plan(self._host_rect, self._word_rects_logical, key,
+                                self._flat_index_map.get(key), self._min_flat_idx, self._max_flat_idx)
+            if not delta:
+                return
+            if scroll_input_busy():
+                return
+            if delta * follow.last_delta < 0:
+                self._fruitless_auto_scrolls = 0
+            recovering = not self._word_rects_logical
+            if not recovering and self._fruitless_auto_scrolls >= 2:
+                # Do not keep pushing at a document boundary. A previously
+                # blocked direction must not disable following for the session.
+                if (now - self._last_auto_scroll_ts < 3.0 or
+                        (follow.last_target_y is not None and abs(follow.anchor.y() - follow.last_target_y) < 8)):
+                    return
+                self._fruitless_auto_scrolls = 0
+            self._last_auto_scroll_ts = now
+            native = self._fruitless_auto_scrolls > 0 and not self.blob.geometry().contains(cursor.toPoint())
+            log.info("Auto-scroll %s (delta %d).", "recovering" if recovering else "centering", delta)
+            self._auto_reference = dict(self._word_rects_logical)
+            self._scroll_started(WheelGlide(delta, now, recovering, native, follow.whole_ticks))
 
     # ---------------- Shutdown ----------------
 

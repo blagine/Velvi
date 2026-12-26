@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import threading
 
-from PySide6.QtCore import Qt, QTimer, Signal, QSize, QUrl
+from PySide6.QtCore import Qt, QTimer, Signal, QSize, QUrl, QEvent
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView, QButtonGroup, QDialog, QDoubleSpinBox, QFileDialog,
@@ -33,6 +33,7 @@ from ..config import (
     LOG_PATH,
     ReaderSettings,
     format_trigger_label,
+    normalize_trigger,
     resolve_models_dir,
     resolve_voices_dir,
 )
@@ -45,15 +46,22 @@ from ..voices import (
     save_recorded_voice,
 )
 
+_FAVORITE_COLOR = "#e85b67"
+
 _TRIGGER_PRESETS = [
     ("MB5 · Forward", "mouse:xbutton2"),
     ("MB4 · Back", "mouse:xbutton1"),
+    ("MB6", "mouse:xbutton:3"),
+    ("MB7", "mouse:xbutton:4"),
+    ("MB8", "mouse:xbutton:5"),
     ("Middle click", "mouse:middle"),
     ("F6", "key:0x75"),
     ("F5", "key:0x74"),
     ("F7", "key:0x76"),
     ("F8", "key:0x77"),
     ("F9", "key:0x78"),
+    ("F13", "key:0x7c"),
+    ("F14", "key:0x7d"),
     ("Unbound", "none"),
 ]
 
@@ -62,6 +70,7 @@ class SettingsDialog(QDialog):
     """Stage preferences until Save and manage local voices."""
 
     settings_saved = Signal(object, bool)  # (ReaderSettings, engine_reload_needed)
+    voice_deleted = Signal(str)
     reload_engine_requested = Signal()
 
     _sig_trigger_captured = Signal(str, object)  # (which, binding_or_none)
@@ -95,7 +104,11 @@ class SettingsDialog(QDialog):
         self._reset_pending = False
         self._normalizer_mode = normalizer_mode
         self._selected_voice = settings.voice
+        self._favorites = {os.path.normcase(s): s for s in settings.favorite_voices}
         self._capturing_which = None
+        self._capture_timer = QTimer(self)
+        self._capture_timer.setInterval(75)
+        self._capture_timer.timeout.connect(self._preview_shortcut)
         self._mic = MicRecorder()
         self._prompt_busy = False
         self._preview_id = 0
@@ -249,10 +262,20 @@ class SettingsDialog(QDialog):
         self._voice_filter.textChanged.connect(self._filter_voices)
         self._voice_kind = self._choice([("All voices", "all"), ("Built-in", "preset"), ("Custom", "custom")], "all", 133)
         self._voice_kind.currentIndexChanged.connect(self._filter_voices)
+        self._favorites_only = button("Favorites", self._filter_voices, "Favorites", "heart", hint="Show only favorite voices")
+        self._favorites_only.setCheckable(True)
         tools.addWidget(self._voice_filter, 1)
+        tools.addWidget(self._favorites_only)
         tools.addWidget(self._voice_kind)
         tools.addWidget(button("", lambda: self._open_path(resolve_voices_dir()), "Icon", "folder", "Open voices folder"))
         layout.addLayout(tools)
+        self._recent_strip = QWidget()
+        self._recent_layout = QHBoxLayout(self._recent_strip)
+        self._recent_layout.setContentsMargins(2, 0, 8, 0)
+        self._recent_layout.setSpacing(8)
+        self._recent_layout.addWidget(label("Recently used", "Hint"))
+        self._recent_buttons = {}
+        layout.addWidget(self._recent_strip)
         self._voice_status = label("", "Notice")
         self._voice_status.setWordWrap(True)
         self._voice_status.hide()
@@ -393,7 +416,7 @@ class SettingsDialog(QDialog):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
     def _build_triggers_tab(self):
-        page, layout = self._header("Shortcuts", "Choose a preset or record a key or mouse button.",
+        page, layout = self._header("Shortcuts", "Record keys, mouse buttons or a combination of both.",
                                     button("Reset", self._reset_default_triggers, "Ghost", "reset"))
         scroll, form = scroll_page()
         layout.addWidget(scroll)
@@ -406,11 +429,17 @@ class SettingsDialog(QDialog):
         row(form, "Pause or resume", self._pause_combo, "Other apps also receive this shortcut.", self._pause_rec_btn)
         self._capture_hint = label("", "Notice")
         self._capture_hint.setWordWrap(True)
+        self._read_combo.currentIndexChanged.connect(self._capture_hint.clear)
+        self._pause_combo.currentIndexChanged.connect(self._capture_hint.clear)
         form.addWidget(self._capture_hint)
+        help_text = label("Extra button missing? Assign it to F13 or F14 in your mouse software, then record it here.", "Hint")
+        help_text.setWordWrap(True)
+        form.addWidget(help_text)
         section(form, "Behavior")
         self._swallow_combo = self._choice([("When reading", "when_active"), ("Always", "always"), ("Never", "never")],
                                            self._original.read_swallow_mode, 172)
-        row(form, "Reserve the read shortcut", self._swallow_combo, "Prevent other apps from receiving the key or button.")
+        row(form, "Reserve the read shortcut", self._swallow_combo,
+            "Block the final key or button in other apps. Raw mouse signals still pass through.")
         self._chk_earcons = Switch(self._original.earcons_enabled)
         row(form, "Start and stop sounds", self._chk_earcons)
         self._chk_dismiss = Switch(self._original.dismiss_on_finish)
@@ -461,6 +490,11 @@ class SettingsDialog(QDialog):
         self._font_row = row(form, "Reader text size", self._font_spin)
         self._chk_autoscroll = Switch(self._original.auto_scroll)
         self._scroll_row = row(form, "Auto-scroll with speech", self._chk_autoscroll)
+        self._scroll_delay = self._number(0.5, 30.0, 0.5, self._original.scroll_return_delay, " s")
+        self._scroll_delay.field.setDecimals(1)
+        self._delay_row = row(form, "Return after scrolling", self._scroll_delay,
+                              "Wait this long after you stop scrolling, then center the spoken word.")
+        self._chk_autoscroll.toggled.connect(self._sync_playback)
         self._style_combo.currentIndexChanged.connect(self._sync_playback)
         self._hl_combo.currentIndexChanged.connect(self._sync_playback)
         self._sync_playback()
@@ -477,6 +511,7 @@ class SettingsDialog(QDialog):
         self._style_row.setVisible(active)
         self._font_row.setVisible(active and self._style_combo.currentData() == "popup")
         self._scroll_row.setVisible(active)
+        self._delay_row.setVisible(active and self._chk_autoscroll.isChecked())
 
     def _build_engine_tab(self):
         page, layout = self._header("Engine", "VelvetVoice Small   ·   Local speech   ·   " + self._normalizer_mode + " normalization",
@@ -516,13 +551,20 @@ class SettingsDialog(QDialog):
     def _filter_voices(self):
         query = self._voice_filter.text().strip().casefold().replace("_", " ")
         kind = self._voice_kind.currentData()
+        favorites = self._favorites_only.isChecked()
+        self._favorites_only.setIcon(icon("heart", _FAVORITE_COLOR if favorites else "#b8c5dc", 16, favorites))
+        self._recent_strip.setVisible(bool(self._recent_buttons) and not query and not favorites and kind == "all")
         matches = 0
         for i in range(self._voice_list.count()):
             item = self._voice_list.item(i)
             entry = item.data(Qt.UserRole)
             visible = (kind == "all" or kind == entry.kind) and query in entry.label.replace("_", " ").casefold()
+            if favorites:
+                visible = visible and os.path.normcase(entry.source) in self._favorites
             item.setHidden(not visible)
             matches += int(visible)
+        self._empty.setText("Click the heart next to a voice to add it to Favorites." if favorites and not self._favorites
+                            else "No matching voices. Try another name or filter.")
         self._empty.setVisible(not matches)
         self._voice_list.setVisible(bool(matches))
 
@@ -531,9 +573,12 @@ class SettingsDialog(QDialog):
         view.blockSignals(True)
         view.clear()
         self._voice_rows = {}
+        self._voice_items = {}
+        self._hearts = {}
         entries = list_custom_voices()
         entries.extend(VoiceEntry(s, s.capitalize(), s, "preset") for s in self._presets)
-        entries.sort(key=lambda e: os.path.normcase(e.source) != os.path.normcase(self._selected_voice))
+        entries.sort(key=lambda e: (os.path.normcase(e.source) != os.path.normcase(self._selected_voice),
+                                    os.path.normcase(e.source) not in self._favorites))
         def display_name(entry):
             name = re.sub(r"_[0-9a-f]{6,8}$", "", entry.label).replace("_", " ")
             return name[:1].upper() + name[1:]
@@ -551,6 +596,7 @@ class SettingsDialog(QDialog):
             item.setData(Qt.AccessibleTextRole, name)
             item.setSizeHint(QSize(1, 60))
             view.addItem(item)
+            self._voice_items[os.path.normcase(entry.source)] = item
             frame = QFrame()
             frame.setObjectName("Voice")
             frame.setCursor(Qt.PointingHandCursor)
@@ -572,6 +618,12 @@ class SettingsDialog(QDialog):
             check = label()
             check.setPixmap(icon("check", "#82beff").pixmap(QSize(20, 20)))
             line.addWidget(check)
+            heart = button("", lambda checked=False, src=entry.source: self._toggle_favorite(src), "Favorite")
+            heart.setFixedSize(32, 32)
+            heart.setCheckable(True)
+            self._hearts[entry.source] = heart
+            self._sync_heart(entry.source)
+            line.addWidget(heart)
             play = button("", lambda checked=False, src=entry.source: self._preview_voice(src),
                           "Play", "play", "Preview " + name)
             line.addWidget(play)
@@ -580,7 +632,66 @@ class SettingsDialog(QDialog):
             if os.path.normcase(entry.source) == os.path.normcase(self._selected_voice):
                 view.setCurrentItem(item)
         view.blockSignals(False)
+        self.set_recent_voices(self._original.recent_voices)
+        self._sync_rows()
+
+    def _sync_heart(self, source):
+        key = os.path.normcase(source)
+        favorite = key in self._favorites
+        heart = self._hearts[source]
+        heart.setChecked(favorite)
+        heart.setIcon(icon("heart", _FAVORITE_COLOR if favorite else "#909fba", 19, favorite))
+        heart.setIconSize(QSize(19, 19))
+        name = self._voice_items[key].data(Qt.AccessibleTextRole)
+        action = f"Remove {name} from favorites" if favorite else f"Add {name} to favorites"
+        heart.setAccessibleName(action)
+        heart.setToolTip(action)
+
+    def _toggle_favorite(self, source):
+        key = os.path.normcase(source)
+        if key in self._favorites:
+            del self._favorites[key]
+        else:
+            self._favorites[key] = source
+        self._sync_heart(source)
         self._filter_voices()
+        self._update_actions()
+
+    def set_recent_voices(self, sources):
+        # Playback can start while the dialog is open. Keep automatic history
+        # separate from unsaved edits to the voice selection or favorites.
+        self._original.recent_voices = list(sources)
+        while self._recent_layout.count() > 1:
+            old = self._recent_layout.takeAt(1).widget()
+            if old:
+                old.hide()
+                old.deleteLater()
+        self._recent_buttons.clear()
+        for source in sources[:3]:
+            key = os.path.normcase(source)
+            item = self._voice_items.get(key)
+            if item is None or key in self._recent_buttons:
+                continue
+            name = item.data(Qt.AccessibleTextRole)
+            pick = button("", lambda checked=False, i=item: self._choose_recent(i), "Recent", hint=name)
+            pick.setCheckable(True)
+            pick.setChecked(key == os.path.normcase(self._selected_voice))
+            pick.setAccessibleName(f"Use {name}")
+            line = QHBoxLayout(pick)
+            line.setContentsMargins(8, 0, 8, 0)
+            line.setSpacing(7)
+            for child in (VoiceMark(item.data(Qt.UserRole).label, 24), ElidedLabel(name)):
+                child.setAttribute(Qt.WA_TransparentForMouseEvents)
+                line.addWidget(child)
+            self._recent_layout.addWidget(pick, 1)
+            self._recent_buttons[key] = pick
+        if len(self._recent_buttons) < 3:
+            self._recent_layout.addStretch(3 - len(self._recent_buttons))
+        self._filter_voices()
+
+    def _choose_recent(self, item):
+        self._voice_list.setCurrentItem(item)
+        self._voice_list.scrollToItem(item)
         self._sync_rows()
 
     def set_engine_loading(self, loading):
@@ -593,6 +704,8 @@ class SettingsDialog(QDialog):
 
     def _sync_rows(self):
         self._sync_eye()
+        for key, pick in self._recent_buttons.items():
+            pick.setChecked(key == os.path.normcase(self._selected_voice))
         for source, (frame, check, play) in self._voice_rows.items():
             chosen = os.path.normcase(source) == os.path.normcase(self._selected_voice)
             if frame.property("chosen") != chosen:
@@ -665,6 +778,7 @@ class SettingsDialog(QDialog):
 
     def _added(self, source):
         self._selected_voice = source
+        self._favorites_only.setChecked(False)
         self._voice_filter.clear()
         self._voice_kind.setCurrentIndex(0)
         self._refresh_voice_list()
@@ -744,6 +858,9 @@ class SettingsDialog(QDialog):
         try:
             self._stop_preview()
             delete_managed_voice(entry.source)
+            self._favorites.pop(os.path.normcase(entry.source), None)
+            self._original.forget_voice(entry.source)
+            self.voice_deleted.emit(entry.source)
             if os.path.normcase(self._selected_voice) == os.path.normcase(entry.source):
                 self._selected_voice = "anna"
             self._refresh_voice_list()
@@ -820,7 +937,7 @@ class SettingsDialog(QDialog):
 
     def _make_trigger_combo(self, current: str) -> Choice:
         combo = Choice()
-        combo.setFixedWidth(182)
+        combo.setFixedWidth(196)
         for label, binding in _TRIGGER_PRESETS:
             combo.addItem(label, binding)
         idx = combo.findData(current.lower())
@@ -829,7 +946,19 @@ class SettingsDialog(QDialog):
         else:
             combo.addItem(format_trigger_label(current, short=True), current)
             combo.setCurrentIndex(combo.count() - 1)
+        combo.setToolTip(combo.currentText())
+        combo.currentTextChanged.connect(combo.setToolTip)
         return combo
+
+    def event(self, event):
+        if event.type() == QEvent.WindowDeactivate and getattr(self, "_capturing_which", None):
+            self._cancel_capture()
+        return super().event(event)
+
+    def _preview_shortcut(self):
+        preview = getattr(self._hooks, "capture_preview", "")
+        if preview:
+            self._capture_hint.setText(f"{format_trigger_label(preview, short=True)}   ·   Release to finish. Esc cancels.")
 
     def _cancel_capture(self):
         if self._capturing_which:
@@ -843,23 +972,31 @@ class SettingsDialog(QDialog):
         if self._capturing_which == which:
             self._cancel_capture()
             return
+        self._cancel_capture()
         self._capturing_which = which
         self._read_rec_btn.setText("Cancel" if which == "read" else "Record")
         self._pause_rec_btn.setText("Cancel" if which == "pause" else "Record")
-        self._capture_hint.setText("Press a key or mouse button. Esc cancels.")
+        self._capture_hint.setText("Hold the keys or buttons together, then release. Esc cancels.")
         self._hooks.start_capture(lambda binding: self._sig_trigger_captured.emit(which, binding))
+        self._capture_timer.start()
         self._update_actions()
 
     def _on_trigger_captured(self, which, binding):
         if self._capturing_which != which:
             return
+        self._capture_timer.stop()
         self._capturing_which = None
         self._read_rec_btn.setText("Record")
         self._pause_rec_btn.setText("Record")
         self._capture_hint.clear()
         if binding:
             combo = self._read_combo if which == "read" else self._pause_combo
-            self._sync_combo_binding(combo, str(binding))
+            value = normalize_trigger(binding)
+            if value:
+                self._sync_combo_binding(combo, value)
+                self._capture_hint.setText(f"Recorded   ·   {format_trigger_label(value, short=True)}")
+            else:
+                self._capture_hint.setText("Try a key, a side button or a key with a click.")
         self._update_actions()
 
     def _sync_combo_binding(self, combo: Choice, binding: str) -> None:
@@ -870,9 +1007,11 @@ class SettingsDialog(QDialog):
             idx = combo.count() - 1
         combo.setCurrentIndex(idx)
         combo.blockSignals(False)
+        combo.setToolTip(combo.currentText())
 
     def _reset_default_triggers(self) -> None:
         self._cancel_capture()
+        self._capture_hint.clear()
         self._sync_combo_binding(self._read_combo, DEFAULT_READ_TRIGGER)
         self._sync_combo_binding(self._pause_combo, DEFAULT_PAUSE_TRIGGER)
         self._swallow_combo.setCurrentIndex(0)
@@ -893,6 +1032,7 @@ class SettingsDialog(QDialog):
     def _pending_settings(self) -> ReaderSettings:
         updated = replace(self._original)
         updated.voice = self._selected_voice
+        updated.favorite_voices = list(self._favorites.values())
         updated.read_trigger = self._read_combo.currentData()
         updated.pause_trigger = self._pause_combo.currentData()
         updated.read_swallow_mode = str(self._swallow_combo.currentData())
@@ -909,6 +1049,7 @@ class SettingsDialog(QDialog):
         updated.follow_style = str(self._style_combo.currentData())
         updated.reader_font_size = int(self._font_spin.value())
         updated.auto_scroll = self._chk_autoscroll.isChecked()
+        updated.scroll_return_delay = self._scroll_delay.value()
         updated.start_with_windows = self._chk_startup.isChecked()
         updated.flow_gain = round(self._flow_gain_spin.value(), 2)
         updated.cpu_threads = int(self._threads_spin.value())

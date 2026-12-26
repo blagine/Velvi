@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 from .pulse import draw_pulse, draw_wordmark, wordmark_renderer
 
 _PATHS = {
+    "heart": "M12 20.5C10 19 2.5 14.1 2.5 8.8C2.5 3.4 8.9 1.7 12 6.5C15.1 1.7 21.5 3.4 21.5 8.8C21.5 14.1 14 19 12 20.5Z",
     "voices": "M3 10v4 M7.5 6v12 M12 3v18 M16.5 7v10 M21 10v4",
     "keys": "M4 5h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V7q0-2 2-2Z M6 9h.1 M10 9h.1 M14 9h.1 M18 9h.1 M6 12h.1 M10 12h.1 M14 12h.1 M18 12h.1 M8 15.5h8",
     "playback": "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M10 8.5l5.5 3.5-5.5 3.5Z",
@@ -35,8 +36,8 @@ _PATHS = {
 
 
 @lru_cache(maxsize=96)
-def icon(name: str, color: str = "#b8c5dc", size: int = 18) -> QIcon:
-    fill = color if name in ("play", "stop") else "none"
+def icon(name: str, color: str = "#b8c5dc", size: int = 18, filled: bool = False) -> QIcon:
+    fill = color if filled or name in ("play", "stop") else "none"
     svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
            f'<path d="{_PATHS[name]}" fill="{fill}" stroke="{color}" stroke-width="2" '
            f'stroke-linecap="round" stroke-linejoin="round"/></svg>')
@@ -301,9 +302,9 @@ class VelviEye(QWidget):
 
 
 class VoiceMark(QWidget):
-    def __init__(self, name):
+    def __init__(self, name, size=36):
         super().__init__()
-        self.setFixedSize(36, 36)
+        self.setFixedSize(size, size)
         self.phase = 0
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._pulse)
@@ -323,6 +324,7 @@ class VoiceMark(QWidget):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
+        p.scale(self.width() / 36, self.height() / 36)
         p.setPen(Qt.NoPen)
         tones = ("#69c7ff", "#96a5ff", "#6fdecf", "#bdabff", "#68b7ff")
         color = QColor(tones[(self.seed // 11) % len(tones)])
@@ -451,6 +453,12 @@ QPushButton:checked { background: #26375b; border-color: #6387e8; color: #c4d9ff
 QPushButton#Accent { background: #253f69; color: #cae7ff; border-color: #395b98; }
 QPushButton#Accent:hover { background: #335089; }
 QPushButton#Icon { padding: 0; min-width: 34px; }
+QPushButton#Recent { background: #1e2535; border-color: #303b52; padding: 0; min-height: 36px; }
+QPushButton#Recent:hover { background: #2c3750; border-color: #617496; }
+QPushButton#Recent:checked { background: #1b3555; border-color: #339be6; }
+QPushButton#Favorite { border: none; padding: 0; min-height: 32px; border-radius: 16px; background: transparent; }
+QPushButton#Favorite:hover, QPushButton#Favorite:focus { background: #384157; }
+QPushButton#Favorites:checked { background: #3b242e; border-color: #b34c59; }
 QPushButton#Play, QPushButton#Delete { border: none; border-radius: 16px;
     min-width: 32px; max-width: 32px; min-height: 32px; max-height: 32px; padding: 0;
     background: #30394d; }

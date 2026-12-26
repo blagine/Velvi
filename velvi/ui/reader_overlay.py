@@ -5,6 +5,7 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 import math
+import time
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
@@ -286,6 +287,7 @@ class ReaderOverlayWidget(QWidget):
 
         self._auto_scroll = True
         self._user_scrolled_away = False
+        self._last_manual_scroll = 0.0
         self._programmatic_scroll = False
         self._last_status = None
         self._scroll_quiet = QTimer(self)
@@ -409,6 +411,7 @@ class ReaderOverlayWidget(QWidget):
         sb.valueChanged.connect(self._on_scroll_changed)
         sb.sliderPressed.connect(self._manual_scroll)
         sb.sliderReleased.connect(self._manual_scroll)
+        sb.actionTriggered.connect(self._manual_scroll)
         self._scroll.viewport().installEventFilter(self)
 
         # Bottom-right resize grip
@@ -422,6 +425,9 @@ class ReaderOverlayWidget(QWidget):
         card_layout.addLayout(grip_row)
 
     def _manual_scroll(self) -> None:
+        if self._programmatic_scroll:
+            return
+        self._last_manual_scroll = time.monotonic()
         self._user_scrolled_away = True
         self._target_scroll_y = None
         self._back_btn.show()
@@ -474,21 +480,30 @@ class ReaderOverlayWidget(QWidget):
         self._status_dot.setStyleSheet(f"color: {color}; font-size: 11px;")
 
     def update_highlight(self, mode: str, seg_idx: int, word_idx: int, auto_scroll: bool) -> None:
+        changed = self._auto_scroll != auto_scroll
         self._auto_scroll = auto_scroll
+        if not auto_scroll:
+            self._target_scroll_y = None
         if self._scroll_quiet.isActive() or self._scroll.verticalScrollBar().isSliderDown():
             mode = "off"
+        elif (auto_scroll and self._user_scrolled_away
+              and time.monotonic() - self._last_manual_scroll >= self._flow.appearance.scroll_return_delay):
+            self._user_scrolled_away = False
+            changed = True
+        if auto_scroll and not self._user_scrolled_away and changed:
+            self._back_btn.hide()
         self._flow.set_highlight_state(mode, seg_idx, word_idx)
 
         if seg_idx < 0 or word_idx < 0:
             return
-        if (seg_idx, word_idx) != (self._last_auto_seg, self._last_auto_word):
+        if changed or (seg_idx, word_idx) != (self._last_auto_seg, self._last_auto_word):
             self._last_auto_seg = seg_idx
             self._last_auto_word = word_idx
             if auto_scroll and not self._user_scrolled_away:
                 rect = self._flow.active_word_rect()
                 if rect is not None:
                     vh = self._scroll.viewport().height()
-                    target = rect.center().y() - vh * 0.42
+                    target = rect.center().y() - vh * 0.5
                     sb = self._scroll.verticalScrollBar()
                     self._target_scroll_y = max(0.0, min(float(sb.maximum()), target))
             elif not auto_scroll:
@@ -505,7 +520,7 @@ class ReaderOverlayWidget(QWidget):
         sb = self._scroll.verticalScrollBar()
         cur = float(sb.value())
         diff = self._target_scroll_y - cur
-        if abs(diff) < 1.2:
+        if abs(diff) < 2.5:
             self._set_scroll_value(int(round(self._target_scroll_y)))
             self._target_scroll_y = None
         else:
@@ -518,7 +533,7 @@ class ReaderOverlayWidget(QWidget):
         if rect is not None:
             vh = self._scroll.viewport().height()
             sb = self._scroll.verticalScrollBar()
-            self._target_scroll_y = max(0.0, min(float(sb.maximum()), rect.center().y() - vh * 0.42))
+            self._target_scroll_y = max(0.0, min(float(sb.maximum()), rect.center().y() - vh * 0.5))
             self._set_scroll_value(int(round(self._target_scroll_y)))
 
     def _set_scroll_value(self, value: int) -> None:

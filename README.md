@@ -11,11 +11,11 @@
 
 Velvi is an open-source reader for Windows. It speaks locally and highlights each word right on the page.
 
-<a href="https://github.com/blagine/Velvi/releases/download/v1.4.0/VelviSetup.exe"><img src="assets/download-windows.svg" width="420" alt="Download Velvi v1.4.0 for Windows x64"></a>
+<a href="https://github.com/blagine/Velvi/releases/download/v1.5.0/VelviSetup.exe"><img src="assets/download-windows.svg" width="420" alt="Download Velvi v1.5.0 for Windows x64"></a>
 
 Windows 10 &amp; 11 · 48 kHz speech · Offline reading after setup
 
-[Get started](#get-started) &nbsp; · &nbsp; [Player controls](#player-controls) &nbsp; · &nbsp; [Settings tour](#settings-tour) &nbsp; · &nbsp; [Release notes](https://github.com/blagine/Velvi/releases/tag/v1.4.0)
+[Get started](#get-started) &nbsp; · &nbsp; [Player controls](#player-controls) &nbsp; · &nbsp; [Settings tour](#settings-tour) &nbsp; · &nbsp; [Release notes](https://github.com/blagine/Velvi/releases/tag/v1.5.0)
 
 **Hear Alba read along** · Press play and unmute the video to hear her voice.
 
@@ -23,11 +23,11 @@ Windows 10 &amp; 11 · 48 kHz speech · Offline reading after setup
 
 https://github.com/user-attachments/assets/0253a45c-cfc5-42db-a9a5-f13056dc9998
 
-<p align="center"><a href="https://github.com/blagine/Velvi/releases/download/v1.4.0/velvi-demo.mp4">Download the demo</a> · 8 seconds · 60 fps · <a href="assets/reading.png">Still image</a></p>
+<p align="center"><a href="https://github.com/blagine/Velvi/releases/download/v1.5.0/velvi-demo.mp4">Download the demo</a> · 8 seconds · 60 fps · <a href="assets/reading.png">Still image</a></p>
 
 ## Get started
 
-1. **Run [VelviSetup.exe](https://github.com/blagine/Velvi/releases/download/v1.4.0/VelviSetup.exe).** Quit any older copy from the system tray first. Stay online during setup and allow about 5 GB of free space. The installer is unsigned, so Windows may show a publisher warning. [Verify the SHA-256 checksum](https://github.com/blagine/Velvi/releases/download/v1.4.0/VelviSetup.exe.sha256).
+1. **Run [VelviSetup.exe](https://github.com/blagine/Velvi/releases/download/v1.5.0/VelviSetup.exe).** Quit any older copy from the system tray first. Stay online during setup and allow about 5 GB of free space. The installer is unsigned, so Windows may show a publisher warning. [Verify the SHA-256 checksum](https://github.com/blagine/Velvi/releases/download/v1.5.0/VelviSetup.exe.sha256).
 2. **Choose Hear a sample** when Velvi opens. If your mouse has no side buttons, choose **Change shortcuts** to set up keyboard controls.
 3. **Select a paragraph** in a browser, editor, or document. Press <kbd>MB5</kbd> (the forward side button) to start. Press <kbd>MB4</kbd> (back) to pause or resume. Press <kbd>MB5</kbd> again to stop.
 
@@ -38,7 +38,9 @@ If Velvi is still starting, it queues your selection. Press **MB5** again to can
 <details>
 <summary><b>What does the installer download?</b></summary>
 
-Setup installs a private Python runtime, the reader, its dependencies, and about **890 MB** of speech, text normalization, and English word timing models. You can see the current step, percentage, megabytes received, and transfer speed for each model.
+With an empty cache, setup downloads about **1.35 GB** in total, including **890 MB** of speech, text normalization, and English word timing models. You can see the current package count, model progress, megabytes received, and transfer speed.
+
+**Updating from v1.4.0?** Quit Velvi from the tray and run the new installer under the same Windows account. Setup checks your installed packages and models first. It can reuse a compatible installation without downloading them again. Your voices and settings stay in place.
 
 <p align="center"><img src="assets/setup.png" width="540" alt="Velvi Setup showing overall progress and the current download speed"></p>
 
@@ -66,6 +68,8 @@ Velvi asks the source app to clear the original selection, then uses Windows OCR
 
 While you scroll, the audio continues. Velvi hides the highlight and suspends word clicks until it can locate the passage again. English timing uses the generated audio and accounts for output latency. When alignment is uncertain, Velvi estimates the timing.
 
+With auto-scroll on, Velvi aims to keep the current line near the middle of the reading area. After you scroll manually, it waits **2 seconds** before following again. Set **Settings → Playback → Return after scrolling** to any delay from 0.5 to 30 seconds. Velvi checks surrounding words to help distinguish repeated phrases.
+
 **Reading a tricky layout?** Choose **Settings → Playback → Show highlights → Popup reader**. You can resize the text, scroll ahead, and use **Back to current** to return to the spoken word.
 
 ### Make highlights your own
@@ -78,6 +82,10 @@ In **Settings → Highlights**, choose **Soft**, **Classic**, **Brush**, **Orbit
 
 Double-click the tray icon or click the gear on the player. [View a still of the voice library and player](assets/preview.png).
 
+Select a heart and choose **Save changes** to keep a voice in **Favorites**. The three voices you most recently used for reading appear above the list. Previews stay out of that history.
+
+<p align="center"><img src="assets/voices.png" width="780" alt="Velvi Voices with three recent readers and red hearts beside Alba and George"></p>
+
 <p align="center">
   <img src="assets/settings.gif" width="780" alt="The Settings window showing the voice library, file import, microphone recording, prompt-based voice generation, Shortcuts, Playback, Highlights, and Engine">
 </p>
@@ -85,7 +93,7 @@ Double-click the tray icon or click the gear on the player. [View a still of the
 | Page | What you can change |
 | --- | --- |
 | **Voices** | Preview a voice and save it to switch at the current word. If you paused, Velvi waits for you to resume. |
-| **Shortcuts** | Bind a key or mouse button, resolve conflicts, and choose when other apps receive the read shortcut. Toggle start and stop sounds. |
+| **Shortcuts** | Record keys, mouse buttons or combinations like Ctrl + Shift + R and Ctrl + MB6. Hold them together and release to finish. Esc cancels. |
 | **Playback** | Set speed, volume, auto-scroll, and whether to hide the player when reading ends. **Smooth speech** groups related sentences and softens hiss. |
 | **Highlights** | Choose separate colors and styles for speech and hover in the page and popup readers. |
 | **Engine** | Choose 48 kHz with LavaSR or 24 kHz for lower CPU use. Adjust CPU threads and flow gain, reload the engine, or open local files. |
@@ -113,6 +121,8 @@ Velvi reads the selection through Windows UI Automation. If the app doesn't expo
 <summary><b>What if nothing happens when I press the shortcut?</b></summary>
 
 Check the tray status and try **Test Read Sample**. If that works, reselect the text and record your shortcut again in **Settings → Shortcuts**. If the voice fails to load, try **Reload Engine / Voice** from the tray menu. **Settings → Engine → Open log** opens the app log.
+
+**Extra mouse button missing?** Velvi can read extra buttons when the driver reports them through Windows Raw Input. If a DPI or macro button sends no distinct input, assign an unused key such as F13 or F14 in your mouse software and record it in Velvi. A plain left click stays available for normal selection. You can combine it with a modifier. The reserve option applies to the final keyboard key or standard mouse button. Raw Input events still reach other applications.
 
 </details>
 

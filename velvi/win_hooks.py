@@ -9,6 +9,9 @@ import threading
 import time
 from typing import Callable
 
+from .config import chord, key_binding, normalize_trigger
+from .raw_mouse import RawMouse, WM_INPUT, WM_INPUT_DEVICE_CHANGE
+
 log = logging.getLogger("velvi.hooks")
 
 # Win32 constants
@@ -20,6 +23,8 @@ WM_SYSKEYDOWN = 0x0104
 WM_SYSKEYUP = 0x0105
 WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
+WM_RBUTTONDOWN = 0x0204
+WM_RBUTTONUP = 0x0205
 WM_MBUTTONDOWN = 0x0207
 WM_MBUTTONUP = 0x0208
 WM_MOUSEWHEEL = 0x020A
@@ -27,6 +32,13 @@ WM_XBUTTONDOWN = 0x020B
 WM_XBUTTONUP = 0x020C
 WM_MOUSEHWHEEL = 0x020E
 WM_QUIT = 0x0012
+WM_REFRESH_RAW = 0x8001
+_BUTTON_MESSAGES = {
+    WM_LBUTTONDOWN: ("mouse:left", True), WM_LBUTTONUP: ("mouse:left", False),
+    WM_RBUTTONDOWN: ("mouse:right", True), WM_RBUTTONUP: ("mouse:right", False),
+    WM_MBUTTONDOWN: ("mouse:middle", True), WM_MBUTTONUP: ("mouse:middle", False),
+    WM_XBUTTONDOWN: ("", True), WM_XBUTTONUP: ("", False),
+}
 
 VK_ESCAPE = 0x1B
 VK_PRIOR = 0x21
@@ -101,10 +113,6 @@ def _xbutton_to_binding(mouse_data: int) -> str:
     return f"mouse:xbutton:{xb}"
 
 
-def _vk_to_binding(vk: int) -> str:
-    return f"key:0x{int(vk):02X}"
-
-
 class SingleInstanceGuard:
     """Prevent duplicate Velvi processes fighting over hooks and GPU memory."""
 
@@ -146,7 +154,7 @@ class GlobalInputHook:
         pause_trigger: str = "mouse:xbutton1",
         read_swallow_mode: str = "when_active",
         debounce_s: float = 0.25,
-        on_scroll_activity: Callable[[], None] | None = None,
+        on_scroll_activity: Callable[[int], None] | None = None,
         check_word_click_fn: Callable[[int, int], tuple[int, int] | None] | None = None,
         on_word_click_seek: Callable[[int, int], None] | None = None,
     ):
@@ -156,12 +164,14 @@ class GlobalInputHook:
         self._on_scroll = on_scroll_activity
         self._check_word_click = check_word_click_fn
         self._on_word_click_seek = on_word_click_seek
-        self._read_trigger = read_trigger.strip().lower()
-        self._pause_trigger = pause_trigger.strip().lower()
+        self._read_trigger = normalize_trigger(read_trigger) or "none"
+        self._pause_trigger = normalize_trigger(pause_trigger) or "none"
         self._read_swallow_mode = read_swallow_mode
         self._debounce_s = debounce_s
 
         self._held_keys: set[int] = set()
+        self._held_mouse: set[str] = set()
+        self._pending = None
         self._swallowed_keys: set[int] = set()
         self._swallowed_mouse: set[str] = set()
         self._last_read_ts = 0.0
@@ -169,6 +179,9 @@ class GlobalInputHook:
 
         # Live trigger binding capture state
         self._capture_cb: Callable[[str | None], None] | None = None
+        self._capture_members: set[str] = set()
+        self.capture_preview = ""
+        self._raw = RawMouse(self._raw_button)
 
         self._kb_hook = None
         self._mouse_hook = None
@@ -181,15 +194,54 @@ class GlobalInputHook:
         self._mouse_proc = HOOKPROC(self._mouse_callback)
 
     def update_triggers(self, read_trigger: str, pause_trigger: str, read_swallow_mode: str) -> None:
-        self._read_trigger = (read_trigger or "none").strip().lower()
-        self._pause_trigger = (pause_trigger or "none").strip().lower()
+        self._read_trigger = normalize_trigger(read_trigger) or "none"
+        self._pause_trigger = normalize_trigger(pause_trigger) or "none"
+        self._pending = None
         self._read_swallow_mode = read_swallow_mode if read_swallow_mode in ("when_active", "always", "never") else "when_active"
+        self._request_raw()
 
     def start_capture(self, on_captured: Callable[[str | None], None]) -> None:
+        self._pending = None
+        self._capture_members.clear()
+        self.capture_preview = ""
         self._capture_cb = on_captured
+        self._request_raw()
 
     def cancel_capture(self) -> None:
         self._capture_cb = None
+        self._capture_members.clear()
+        self.capture_preview = ""
+        self._request_raw()
+
+    def _request_raw(self):
+        if self._thread_id:
+            user32.PostThreadMessageW(self._thread_id, WM_REFRESH_RAW, 0, 0)
+
+    def _refresh_raw(self):
+        # Keep the high-rate raw mouse stream off unless we actually need it.
+        enabled = self._capture_cb is not None or any(
+            "mouse:xbutton:" in binding for binding in (self._read_trigger, self._pause_trigger)
+        )
+        try:
+            self._raw.refresh(enabled)
+        except Exception:
+            log.exception("Extended mouse input unavailable")
+        if not enabled:
+            self._held_mouse = {b for b in self._held_mouse if not b.startswith("mouse:xbutton:")}
+            self._swallowed_mouse = {b for b in self._swallowed_mouse if not b.startswith("mouse:xbutton:")}
+
+    def _raw_button(self, number: int, pressed: bool):
+        binding = f"mouse:xbutton:{number - 3}"
+        if pressed:
+            self._handle_binding_down(binding, True)
+        else:
+            self._handle_binding_up(binding, True)
+
+    def _finish_capture(self, value):
+        cb = self._capture_cb
+        self.cancel_capture()
+        if cb:
+            cb(value)
 
     def _should_swallow_read(self) -> bool:
         if self._read_swallow_mode == "always":
@@ -199,41 +251,71 @@ class GlobalInputHook:
         return False
 
     def _handle_binding_down(self, binding: str, is_mouse: bool, vk: int = 0) -> bool:
-        """Process a logical trigger press. Returns True if event should be swallowed."""
-        # 1. Live capture mode takes highest priority
-        cb = self._capture_cb
-        if cb is not None:
-            self._capture_cb = None
-            if not is_mouse and vk == VK_ESCAPE:
-                cb(None)
+        held = self._held_mouse if is_mouse else self._held_keys
+        swallowed = self._swallowed_mouse if is_mouse else self._swallowed_keys
+        code = binding if is_mouse else vk
+        if code in held:
+            return code in swallowed
+        held.add(code)
+        self._pending = None
+        if self._capture_cb is not None:
+            # Leave an ordinary click available to Cancel, change tabs or
+            # close Settings. A modified left click is a real shortcut.
+            if binding == "mouse:left" and not self._capture_members:
+                return False
+            swallowed.add(code)
+            if vk == VK_ESCAPE:
+                self._finish_capture(None)
             else:
-                cb(binding)
-            if is_mouse:
-                self._swallowed_mouse.add(binding)
-            else:
-                self._swallowed_keys.add(vk)
+                self._capture_members.add(binding)
+                self.capture_preview = chord(self._capture_members)
             return True
 
+        parts = self._held_mouse | {key_binding(key) for key in self._held_keys}
+        combination = chord(parts)
+        if combination not in (self._read_trigger, self._pause_trigger):
+            return False
+        # A shorter shortcut may also be the start of the other shortcut.
+        # Delay that action until release so the longer one can win.
+        if (any(parts < set(other.split("+")) for other in (self._read_trigger, self._pause_trigger))
+                or parts <= {"key:0x10", "key:0x11", "key:0x12", "key:0x5b"}):
+            self._pending = combination
+            reserve = combination == self._read_trigger and self._should_swallow_read()
+        else:
+            reserve = self._fire(combination)
+        if reserve:
+            swallowed.add(code)
+        return reserve
+
+    def _handle_binding_up(self, binding: str, is_mouse: bool, vk: int = 0) -> bool:
+        held = self._held_mouse if is_mouse else self._held_keys
+        swallowed = self._swallowed_mouse if is_mouse else self._swallowed_keys
+        code = binding if is_mouse else vk
+        held.discard(code)
+        reserve = code in swallowed
+        swallowed.discard(code)
+        if self._capture_cb is not None and binding in self._capture_members:
+            self._finish_capture(self.capture_preview)
+        elif self._pending and binding in self._pending.split("+"):
+            pending, self._pending = self._pending, None
+            self._fire(pending)
+        return reserve
+
+    def _fire(self, binding: str) -> bool:
         now = time.monotonic()
-        # 2. Pause/Resume trigger — ALWAYS passes through to Wispr Flow / active app!
+        # Pause/resume passes through to the active app.
         if binding == self._pause_trigger and self._pause_trigger != "none":
             if now - self._last_pause_ts >= 0.14:
                 self._last_pause_ts = now
                 self._on_pause()
             return False
 
-        # 3. Read/Stop trigger
         if binding == self._read_trigger and self._read_trigger != "none":
             swallow = self._should_swallow_read()
             if now - self._last_read_ts >= self._debounce_s:
                 self._last_read_ts = now
                 self._on_read()
-            if swallow:
-                if is_mouse:
-                    self._swallowed_mouse.add(binding)
-                else:
-                    self._swallowed_keys.add(vk)
-                return True
+            return swallow
         return False
 
     def _keyboard_callback(self, n_code: int, w_param: int, l_param: int) -> int:
@@ -243,17 +325,18 @@ class GlobalInputHook:
                 vk = int(info.vkCode)
                 if info.dwExtraInfo != VELVI_INJECTED_TAG:
                     if w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                        if self._handle_binding_down(key_binding(vk), False, vk):
+                            return 1
                         if vk in _SCROLL_VKS and self._is_active_fn() and self._on_scroll is not None:
-                            self._on_scroll()
-                        if vk not in self._held_keys:
-                            self._held_keys.add(vk)
-                            binding = _vk_to_binding(vk).lower()
-                            if self._handle_binding_down(binding, is_mouse=False, vk=vk):
-                                return 1
+                            # Signed wheel equivalent, used only when the passage leaves the screen.
+                            amount = 120
+                            if vk in (VK_PRIOR, VK_NEXT):
+                                amount = 1200
+                            elif vk in (VK_HOME, VK_END):
+                                amount = 4800
+                            self._on_scroll(amount if vk in (VK_UP, VK_PRIOR, VK_HOME) else -amount)
                     elif w_param in (WM_KEYUP, WM_SYSKEYUP):
-                        self._held_keys.discard(vk)
-                        if vk in self._swallowed_keys:
-                            self._swallowed_keys.discard(vk)
+                        if self._handle_binding_up(key_binding(vk), False, vk):
                             return 1
             except Exception as exc:
                 log.exception("Keyboard hook error: %s", exc)
@@ -264,38 +347,40 @@ class GlobalInputHook:
             try:
                 if w_param in (WM_MOUSEWHEEL, WM_MOUSEHWHEEL):
                     info = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                    if info.dwExtraInfo != VELVI_INJECTED_TAG and self._is_active_fn() and self._on_scroll is not None:
-                        self._on_scroll()
-                elif w_param == WM_LBUTTONDOWN:
-                    if self._capture_cb is None and self._is_active_fn() and self._check_word_click is not None:
-                        info = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                        hit = self._check_word_click(int(info.pt.x), int(info.pt.y))
-                        if hit is not None:
-                            if self._on_word_click_seek is not None:
-                                self._on_word_click_seek(hit[0], hit[1])
-                            self._swallowed_mouse.add("mouse:left")
+                    if info.dwExtraInfo != VELVI_INJECTED_TAG:
+                        delta = ctypes.c_short(info.mouseData >> 16).value
+                        if w_param == WM_MOUSEHWHEEL:
+                            binding = "mouse:wheelright" if delta > 0 else "mouse:wheelleft"
+                            delta = 0
+                        else:
+                            binding = "mouse:wheelup" if delta > 0 else "mouse:wheeldown"
+                        reserve = self._handle_binding_down(binding, True)
+                        self._handle_binding_up(binding, True)
+                        if reserve:
                             return 1
-                elif w_param == WM_LBUTTONUP:
-                    if "mouse:left" in self._swallowed_mouse:
-                        self._swallowed_mouse.discard("mouse:left")
-                        return 1
-                elif w_param in (WM_XBUTTONDOWN, WM_MBUTTONDOWN):
-                    if w_param == WM_MBUTTONDOWN:
-                        binding = "mouse:middle"
-                    else:
-                        info = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                        binding = _xbutton_to_binding(info.mouseData)
-                    if self._handle_binding_down(binding, is_mouse=True):
-                        return 1
-                elif w_param in (WM_XBUTTONUP, WM_MBUTTONUP):
-                    if w_param == WM_MBUTTONUP:
-                        binding = "mouse:middle"
-                    else:
-                        info = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                        binding = _xbutton_to_binding(info.mouseData)
-                    if binding in self._swallowed_mouse:
-                        self._swallowed_mouse.discard(binding)
-                        return 1
+                        if self._is_active_fn() and self._on_scroll is not None:
+                            if any(user32.GetAsyncKeyState(key) & 0x8000 for key in (16, 17, 18)):
+                                delta = 0
+                            self._on_scroll(delta)
+                elif w_param in _BUTTON_MESSAGES:
+                    info = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+                    if info.dwExtraInfo != VELVI_INJECTED_TAG:
+                        binding, down = _BUTTON_MESSAGES[w_param]
+                        if not binding:
+                            binding = _xbutton_to_binding(info.mouseData)
+                        if down:
+                            if self._handle_binding_down(binding, True):
+                                return 1
+                            if (binding == "mouse:left" and not self._held_keys and self._capture_cb is None
+                                    and self._is_active_fn() and self._check_word_click is not None):
+                                hit = self._check_word_click(int(info.pt.x), int(info.pt.y))
+                                if hit is not None:
+                                    if self._on_word_click_seek is not None:
+                                        self._on_word_click_seek(hit[0], hit[1])
+                                    self._swallowed_mouse.add(binding)
+                                    return 1
+                        elif self._handle_binding_up(binding, True):
+                            return 1
             except Exception as exc:
                 log.exception("Mouse hook error: %s", exc)
         return user32.CallNextHookEx(self._mouse_hook, n_code, w_param, l_param)
@@ -308,13 +393,23 @@ class GlobalInputHook:
             log.error("Failed to install WH_KEYBOARD_LL hook.")
         if not self._mouse_hook:
             log.warning("Failed to install WH_MOUSE_LL hook.")
+        self._refresh_raw()
         self._ready.set()
 
         msg = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == WM_REFRESH_RAW:
+                self._refresh_raw()
+                continue
+            if msg.message in (WM_INPUT, WM_INPUT_DEVICE_CHANGE):
+                try:
+                    self._raw.process(msg)
+                except Exception:
+                    log.exception("Extra mouse button processing failed")
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
 
+        self._raw.close()
         if self._kb_hook:
             user32.UnhookWindowsHookEx(self._kb_hook)
             self._kb_hook = None

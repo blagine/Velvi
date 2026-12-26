@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QApplication
 
 from velvi import screen_locator as locator
 from velvi.audio_player import SegmentAudioPlayer
-from velvi.scroll_tracker import ScrollTracker
+from velvi.scroll_tracker import PageFollow, ScrollTracker, WheelGlide
 from velvi.text_capture import INPUT
 from velvi.text_segments import align_words_to_audio, segment_text
 from velvi.ui.highlight_overlay import InPlaceHighlightOverlay
@@ -36,6 +36,98 @@ def test_wheel_and_clipboard_share_win32_signature(monkeypatch):
     assert locator.send_smooth_scroll(1, rect, -120, rect.center())
     assert not locator.send_smooth_scroll(2, rect, 120, rect.center())
     assert sent == [(1, -120, ctypes.sizeof(INPUT))]
+
+
+def test_follow_targets_reading_pane_without_moving_pointer(monkeypatch):
+    posted = []
+    host = QRectF(-600, 20, 500, 400)
+    monkeypatch.setattr(locator, "get_foreground_root_hwnd", lambda: 17)
+    monkeypatch.setattr(locator, "get_window_logical_rect", lambda hwnd: (host, 1.5, (-900, 30)))
+    monkeypatch.setattr(locator, "_reading_pane", lambda hwnd, point: 18)
+    monkeypatch.setattr(locator.user32, "GetAncestor", lambda hwnd, flag: 17)
+    monkeypatch.setattr(locator.user32, "GetAsyncKeyState", lambda key: 0)
+    monkeypatch.setattr(locator.user32, "PostMessageW", lambda *args: posted.append(args) or 1)
+    monkeypatch.setattr(locator.user32, "SendInput", lambda *args: pytest.fail("unexpected wheel injection"))
+    assert locator.send_smooth_scroll(17, host, -120, QPointF(600, 10), host.center())
+    assert posted == [(18, 0x020A, (-120 & 0xffff) << 16, (330 << 16) | (-525 & 0xffff))]
+    monkeypatch.setattr(locator.user32, "GetAsyncKeyState", lambda key: 0x8000 if key == 17 else 0)
+    assert not locator.send_smooth_scroll(17, host, -120, QPointF(), host.center())
+    assert len(posted) == 1
+
+
+def test_page_centering_and_bounded_recovery():
+    follow = PageFollow()
+    host = QRectF(20, 100, 700, 600)
+    key = (0, 4)
+    for y, expected in ((290, 120), (390, 0), (490, -120)):
+        mapping = {key: QRectF(70, y, 50, 20)}
+        assert follow.plan(host, mapping, key, 4, 4, 4) == expected
+    follow.manual(-360)
+    follow.manual(120)
+    assert follow.plan(host, {}, key, 4, None, None) == 240
+    follow.sent(240, recovering=True)
+    assert follow.plan(host, {}, key, 4, None, None) == 0
+    follow.manual(120)
+    assert follow.plan(host, {}, key, 4, None, None) == -120
+    follow.observe(mapping, None)
+    assert follow.plan(host, {}, key, 4, None, None) == 0
+
+
+@pytest.mark.parametrize("total,whole", [(960, False), (-661, False), (19, False), (-720, True)])
+def test_glide_is_monotonic_and_delivers_exact_wheel_total(total, whole):
+    glide = WheelGlide(total, 0.0, True, False, whole)
+    changes = []
+    for t in np.arange(0, 1.3, 0.017):
+        change = glide.advance(t)
+        glide.delivered += change
+        if change:
+            changes.append(change)
+    assert len(changes) > 2
+    assert sum(changes) == total
+    assert all(change * total > 0 for change in changes)
+    if whole:
+        assert all(change % 120 == 0 for change in changes)
+
+
+def test_glide_uses_measured_distance_only_once():
+    glide = WheelGlide(180, 0, False, False, False, delivered=180)
+    assert glide.finish_centering(0.3, 90, 45)
+    assert 0 < glide.total < 90 and glide.prior == 180
+    glide.delivered += glide.advance(0.6)
+    assert not glide.finish_centering(0.6, 100, 35)
+
+
+def _find_passage(text, screen, original=None, hint=None):
+    words = []
+    for line, sentence in enumerate(screen):
+        y = 20 + line * 28
+        for i, token in enumerate(sentence.split()):
+            rect = QRectF(i * 56, y, 50, 19)
+            words.append(locator.OcrWord(token, locator.normalize_token(token), rect, rect.getRect(), line))
+    return locator.align_segments_to_ocr_words(
+        segment_text(text), words, QRectF(0, 0, 1200, 400), original=original, cursor_hint=hint
+    )
+
+
+def test_scroll_rejects_repeated_pair_and_scattered_votes():
+    text = "The reader waits for 2 seconds before following the selected passage again."
+    first = _find_passage(text, [text])
+    assert first.context
+    for other in ("Next update in 2 seconds", "The time for 2 seconds of the show again"):
+        assert not _find_passage(text, [other], first.context).word_rects
+    partial = _find_passage(text, ["before following the selected passage again"], first.context)
+    assert len(partial.word_rects) == 6
+
+
+def test_short_selection_uses_original_neighbors_even_if_cursor_favors_copy():
+    original = "The reader waits 2 seconds before following the selection"
+    copy = "An alarm takes 2 seconds to sound when ready"
+    first = _find_passage("2 seconds", [original])
+    assert first.context
+    assert not _find_passage("2 seconds", [copy], first.context).word_rects
+    restored = _find_passage("2 seconds", [copy, original], first.context, QPointF(180, 27))
+    assert len(restored.word_rects) == 2
+    assert all(rect.top() == 48 for rect in restored.word_rects.values())
 
 
 def test_repeated_phrase_and_punctuation_indices():
@@ -302,7 +394,11 @@ def test_scroll_rejects_late_ocr_and_clears_stale_clicks(monkeypatch):
         reader.inplace_overlay.set_hovered((0, 0))
         reader._tracker = SimpleNamespace(samples=[1], measure=lambda cap: 0)
         assert reader.inplace_overlay._anim_rect is not None
-        reader._on_manual_scroll()
+        reader._follow.manual(-960)
+        reader._glide = WheelGlide(960, 0, True, False, False, delivered=240)
+        reader._on_manual_scroll(-120)
+        assert reader._glide is None
+        assert reader._follow.return_delta == 840
         assert reader.inplace_overlay._anim_rect is None
         assert reader.inplace_overlay._hovered_key is None
         assert not reader.inplace_overlay._word_rects
@@ -398,6 +494,30 @@ def test_popup_hides_highlight_during_manual_scroll():
     popup.update_highlight("word", 0, 2, True)
     assert popup._flow._highlight_mode == "word"
     assert popup._flow._active_word == 2
+    popup.close()
+
+
+def test_popup_returns_even_if_the_word_has_not_changed(monkeypatch):
+    from velvi.ui import reader_overlay
+
+    app = QApplication.instance() or QApplication([])
+    popup = reader_overlay.ReaderOverlayWidget()
+    popup.set_segments(segment_text("Follow this sentence."))
+    popup._flow.appearance.scroll_return_delay = 3.5
+    clock = SimpleNamespace(now=1.0)
+    monkeypatch.setattr(reader_overlay, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    popup.update_highlight("word", 0, 0, True)
+    popup._manual_scroll()
+    clock.now = 3.0
+    popup._manual_scroll()
+    popup._scroll_quiet.stop()
+    clock.now = 6.4
+    popup.update_highlight("word", 0, 0, True)
+    assert popup._user_scrolled_away
+    clock.now = 6.5
+    popup.update_highlight("word", 0, 0, True)
+    assert not popup._user_scrolled_away
+    assert popup._target_scroll_y is not None
     popup.close()
 
 

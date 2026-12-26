@@ -252,14 +252,13 @@ def _send_ctrl_c() -> None:
 
 def _capture_via_clipboard(source: int) -> str:
     """Safely send Ctrl+C, poll clipboard sequence number, read Unicode text, and restore clipboard."""
-    # Avoid Ctrl+Shift+C (DevTools) or Ctrl+Alt+C collisions
-    deadline = time.monotonic() + 0.08
-    while time.monotonic() < deadline and (_key_pressed(VK_SHIFT) or _key_pressed(VK_MENU) or _key_pressed(VK_CONTROL)):
+    # A read chord fires on its final press. Let its modifiers come up
+    # before synthesizing Ctrl+C in the foreground application.
+    deadline = time.monotonic() + 0.8
+    while any(_key_pressed(k) for k in (VK_SHIFT, VK_MENU, VK_CONTROL, 0x5B, 0x5C)):
+        if time.monotonic() >= deadline or user32.GetForegroundWindow() != source:
+            return ""
         time.sleep(0.01)
-
-    if _key_pressed(VK_SHIFT) or _key_pressed(VK_MENU):
-        log.debug("Modifier still held; aborting clipboard fallback.")
-        return ""
 
     saved_text = _get_clipboard_text()
     seq_before = user32.GetClipboardSequenceNumber()

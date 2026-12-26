@@ -100,14 +100,16 @@ def test_settings_roundtrip_and_sanitization(tmp_path: Path):
     assert loaded.auto_scroll is False
 
     # Verify popup style persists cleanly
-    s_popup = ReaderSettings(follow_style="popup")
+    s_popup = ReaderSettings(follow_style="popup", scroll_return_delay=4.5)
     save_settings(s_popup, path)
     assert load_settings(path).follow_style == "popup"
+    assert load_settings(path).scroll_return_delay == 4.5
 
     # Legacy v1.0 migration
     legacy_path = tmp_path / "legacy.json"
     legacy_path.write_text(json.dumps({"swallow_f6_when_active": False, "mouse_trigger": "xbutton1"}), encoding="utf-8")
     mig = load_settings(legacy_path)
+    assert mig.scroll_return_delay == 2.0
     assert mig.read_swallow_mode == "never"
     assert mig.read_trigger == "mouse:xbutton1"
 
@@ -205,18 +207,23 @@ def test_global_input_hook_matching_swallow_and_capture():
     )
     # Pause ALWAYS passes through (returns False)
     assert hook._handle_binding_down("mouse:xbutton1", is_mouse=True) is False
+    assert hook._handle_binding_up("mouse:xbutton1", is_mouse=True) is False
     assert events[-1] == "pause"
 
     # Read passes through when idle, swallows when active
     assert hook._handle_binding_down("mouse:xbutton2", is_mouse=True) is False
+    assert hook._handle_binding_up("mouse:xbutton2", is_mouse=True) is False
     active["val"] = True
     assert hook._handle_binding_down("mouse:xbutton2", is_mouse=True) is True
+    assert hook._handle_binding_up("mouse:xbutton2", is_mouse=True) is True
     assert events == ["pause", "read", "read"]
 
-    # Live capture mode intercepts next binding and swallows it
+    # Capture collects the chord until the first release.
     captured: list[str | None] = []
     hook.start_capture(lambda b: captured.append(b))
     assert hook._handle_binding_down("mouse:xbutton1", is_mouse=True) is True
+    assert not captured
+    assert hook._handle_binding_up("mouse:xbutton1", is_mouse=True) is True
     assert captured == ["mouse:xbutton1"]
 
 

@@ -47,6 +47,22 @@ def reader(monkeypatch, tmp_path):
     app.processEvents()
 
 
+def test_recent_voices_follow_playback_once_per_read(reader):
+    for voice in ("anna", "alba", "george", "peter", "alba"):
+        reader.engine.voice_source = voice
+        reader._begin_synthesis()
+        reader._remember_playback_voice(reader.player.get_timeline())
+        assert reader._voice_to_remember == voice
+        reader._remember_playback_voice({"speech_started": True})
+        assert reader._voice_to_remember is None
+    reader._save_sliders()
+    assert config.load_settings(controller.SETTINGS_PATH).recent_voices == ["alba", "peter", "george"]
+    reader._voice_to_remember = "peter"
+    reader._forget_voice("peter")
+    reader._remember_playback_voice({"speech_started": True})
+    assert reader.settings.recent_voices == ["alba", "george"]
+
+
 def test_first_run_only_and_tray_reopen(reader):
     reader.start()
     dlg = reader._welcome

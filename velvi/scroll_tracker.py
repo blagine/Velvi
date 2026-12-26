@@ -3,10 +3,145 @@
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import dataclass
+from statistics import median
 
 import numpy as np
+from PySide6.QtCore import QPointF
 
 from .screen_locator import LocateResult
+
+
+@dataclass
+class WheelGlide:
+    """An eased, signed wheel displacement integrated on the player's frame clock."""
+
+    total: int
+    start: float
+    recovering: bool
+    native: bool
+    whole_ticks: bool
+    delivered: int = 0
+    prior: int = 0
+    next_sample: float = 0.0
+    last_shift: int | None = None
+
+    def advance(self, now: float) -> int:
+        # Round the cumulative position, not each frame. Even short gestures
+        # and irregular frame intervals deliver exactly the requested total.
+        duration = min(1.15, 0.14 + abs(self.total) / 2100)
+        t = max(0.0, min(1.0, (now - self.start) / duration))
+        progress = t * t * (3 - 2 * t)
+        unit = 120 if self.whole_ticks else 1
+        position = self.total if t >= 1 else round(self.total * progress / unit) * unit
+        return position - self.delivered
+
+    def finish_centering(self, now: float, shift: float, remaining: float) -> bool:
+        """Continue the same gesture once if the host moved less than expected."""
+        if (self.prior or self.whole_ticks or self.recovering or self.delivered * shift <= 0
+                or abs(shift) < 24 or remaining * shift <= 0 or abs(remaining) < 16):
+            return False
+        # Leave room for the fractional line many hosts keep internally.
+        extra = round(self.delivered * 0.82 * min(1.0, remaining / shift))
+        if not extra:
+            return False
+        self.prior = self.delivered
+        self.total = extra
+        self.delivered = 0
+        self.start = now
+        return True
+
+
+class PageFollow:
+    """Learn a host's wheel distance from consecutive, stable OCR frames."""
+
+    def __init__(self):
+        self.anchor: QPointF | None = None
+        self.pixels_per_tick = 100.0
+        self.whole_ticks = False
+        self.last_delta = 0
+        self.last_target_y: float | None = None
+        self.return_delta = 0
+        self.recovery_steps = 0
+
+    def manual(self, wheel: int) -> None:
+        # Keep a bounded route back if no selected words remain visible.
+        self.last_delta = 0
+        self.return_delta = max(-4800, min(4800, self.return_delta - wheel))
+        self.recovery_steps = 0
+
+    def observe(self, mapping, previous) -> bool:
+        self.return_delta = self.recovery_steps = 0
+        if not previous or not self.last_delta:
+            return True
+        common = previous.keys() & mapping.keys()
+        if not common:
+            return True
+        shift = median(mapping[k].center().y() - previous[k].center().y() for k in common)
+        if abs(shift) < 4:
+            self.whole_ticks = True
+            return False
+        if shift * self.last_delta > 0:
+            measured = abs(shift * 120 / self.last_delta)
+            if measured > self.pixels_per_tick * 1.8 and abs(self.last_delta) < 120:
+                self.whole_ticks = True
+                measured = abs(shift)
+            self.pixels_per_tick = max(16.0, min(600.0, measured))
+        return True
+
+    def plan(self, host, mapping, key, flat, first, last) -> int:
+        if not mapping:
+            if self.anchor is None or not self.return_delta or self.recovery_steps >= 20:
+                return 0
+            # Undo a continuous gesture in one glide. Long estimated jumps
+            # (e.g. scrollbar drags) get a checkpoint before going further.
+            amount = min(1440, abs(self.return_delta))
+            if self.whole_ticks:
+                amount = max(1, round(amount / 120)) * 120
+            return (1 if self.return_delta > 0 else -1) * amount
+        rect = mapping.get(key)
+        if rect is None and flat is not None and first is not None and last is not None and first <= flat <= last:
+            # An OCR miss inside a line can still use a neighbor for scrolling.
+            # Do not invent a highlight or a click target for the missing word.
+            rect = next((mapping[(key[0], key[1] + offset)] for offset in (-1, 1, -2, 2)
+                         if (key[0], key[1] + offset) in mapping), None)
+        estimated = rect is None
+        if estimated:
+            if flat is None or first is None or last is None or first <= flat <= last:
+                return 0
+            up = flat < first
+            edge = (min if up else max)(mapping.values(), key=lambda r: r.center().y())
+            self.anchor = edge.center()
+            # Use the visible text's line density to estimate the missing
+            # word's location, instead of searching one notch at a time.
+            ys = [r.center().y() for r in mapping.values()]
+            pitch = max(edge.height() * 1.4, 12)
+            words_per_line = max(1, len(mapping) / (1 + (max(ys) - min(ys)) / pitch))
+            gap = first - flat if up else flat - last
+            missing = min(host.height() * 0.45, max(1, gap / words_per_line) * pitch)
+            distance = host.center().y() - self.anchor.y()
+            distance = max(pitch, distance + missing) if up else min(-pitch, distance - missing)
+            rect = edge
+        else:
+            self.anchor = rect.center()
+            distance = host.center().y() - self.anchor.y()
+        # Avoid bouncing across the midpoint on hosts that snap to whole lines.
+        tolerance = max(14.0, rect.height() * 0.85)
+        if self.whole_ticks:
+            tolerance = max(tolerance, self.pixels_per_tick * 0.52)
+        if not estimated and abs(distance) <= tolerance:
+            return 0
+        amount = abs(distance) / self.pixels_per_tick
+        delta = max(1, round(amount)) * 120 if self.whole_ticks else max(20, round(amount * 120))
+        return (1 if distance > 0 else -1) * min(960, delta)
+
+    def sent(self, delta: int, recovering: bool) -> None:
+        self.last_delta = delta
+        self.last_target_y = self.anchor.y() if self.anchor is not None else None
+        if recovering:
+            self.recovery_steps += 1
+            remaining = max(0, abs(self.return_delta) - abs(delta))
+            self.return_delta = remaining if delta > 0 else -remaining
 
 
 class ScrollTracker:

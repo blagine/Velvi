@@ -156,6 +156,70 @@ def test_voice_filter_selection_and_save(dialog):
     assert saved[0][0].voice == "alba" and not saved[0][1]
 
 
+def test_favorite_heart_and_search(dialog, tmp_path):
+    from velvi.config import load_settings, save_settings
+
+    saved = []
+    dialog.settings_saved.connect(lambda state, reload: saved.append((state, reload)))
+    heart = dialog._hearts["alba"]
+    QTest.mouseClick(heart, Qt.LeftButton)
+    assert heart.isChecked() and "Remove Alba" in heart.accessibleName()
+    assert dialog._selected_voice == "anna" and dialog._preview_source is None
+    assert not dialog._original.favorite_voices
+    dialog._favorites_only.click()
+    assert dialog._voice_items["anna"].isHidden()
+    assert not dialog._voice_items["alba"].isHidden()
+    dialog._voice_filter.setText("george")
+    assert dialog._empty.isVisible()
+    dialog._voice_filter.clear()
+    heart.click()
+    assert dialog._empty.isVisible() and "heart" in dialog._empty.text()
+    assert not dialog._save.isEnabled()
+    dialog._favorites_only.click()
+    heart.click()
+    dialog._save.click()
+    assert not saved[0][1]
+    path = tmp_path / "settings.json"
+    save_settings(saved[0][0], path)
+    assert load_settings(path).favorite_voices == ["alba"]
+
+
+def test_recent_picks_and_cancel(dialog):
+    assert dialog._recent_strip.isHidden()
+    dialog.set_recent_voices(["george", "missing.wav", "anna"])
+    assert list(dialog._recent_buttons) == ["george", "anna"]
+    assert not dialog._save.isEnabled()
+    dialog._hearts["alba"].click()
+    dialog.set_recent_voices(["alba", "george", "anna"])
+    assert dialog._hearts["alba"].isChecked()
+    dialog._favorites_only.click()
+    assert dialog._recent_strip.isHidden()
+    dialog._favorites_only.click()
+    QTest.mouseClick(dialog._recent_buttons["george"], Qt.LeftButton)
+    assert dialog._selected_voice == "george" and dialog._save.isEnabled()
+    assert dialog._pending_settings().recent_voices == ["alba", "george", "anna"]
+    dialog.reject()
+    assert not dialog._original.favorite_voices and dialog._original.voice == "anna"
+
+
+def test_deleted_voice_leaves_both_lists(dialog, monkeypatch):
+    entry = ui.VoiceEntry("test", "Test", "test.wav", "custom", managed=True)
+    voices = [entry]
+    monkeypatch.setattr(ui, "list_custom_voices", lambda: voices.copy())
+    monkeypatch.setattr(ui, "delete_managed_voice", lambda source: voices.clear())
+    monkeypatch.setattr(ui.QMessageBox, "question", lambda *args: ui.QMessageBox.Yes)
+    deleted = []
+    dialog.voice_deleted.connect(deleted.append)
+    dialog._refresh_voice_list()
+    dialog._hearts[entry.source].click()
+    dialog.set_recent_voices([entry.source, "anna"])
+    dialog._delete_voice(entry)
+    assert deleted == [entry.source]
+    assert dialog._pending_settings().favorite_voices == []
+    assert dialog._pending_settings().recent_voices == ["anna"]
+    assert list(dialog._recent_buttons) == ["anna"]
+
+
 def test_independent_highlight_styles_and_colors(dialog, tmp_path):
     from velvi.config import save_settings, load_settings
 
@@ -236,6 +300,31 @@ def test_shortcut_conflict_and_cancel(dialog):
     d._pause_rec_btn.click()
     d._nav.button(2).click()
     assert d._hooks.capture is None
+
+
+def test_record_mixed_shortcut_preview_save_and_focus_loss(dialog):
+    from velvi.win_hooks import GlobalInputHook
+
+    hook = GlobalInputHook(lambda: None, lambda: None, lambda: False)
+    dialog._hooks = hook
+    dialog.show_shortcuts()
+    dialog._read_rec_btn.click()
+    hook._handle_binding_down("key:0x11", False, 0xA2)
+    hook._raw_button(6, True)
+    dialog._preview_shortcut()
+    assert "Ctrl + MB6" in dialog._capture_hint.text()
+    assert not dialog._save.isEnabled()
+    hook._raw_button(6, False)
+    hook._handle_binding_up("key:0x11", False, 0xA2)
+    assert dialog._read_combo.currentText() == "Ctrl + MB6"
+    dialog._pause_rec_btn.click()
+    QApplication.sendEvent(dialog, QEvent(QEvent.WindowDeactivate))
+    assert hook._capture_cb is None
+    saved = []
+    dialog.settings_saved.connect(lambda state, _: saved.append(state))
+    dialog._save.click()
+    assert saved[0].read_trigger == "key:0x11+mouse:xbutton:3"
+    assert saved[0].pause_trigger == "mouse:xbutton1"
 
 
 def test_reset_is_staged_and_contextual_controls(dialog):

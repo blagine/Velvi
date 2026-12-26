@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import json
 import os
 import re
@@ -66,6 +66,10 @@ VALID_SWALLOW_MODES = ("when_active", "always", "never")
 VALID_CODECS = ("48k", "24k")
 
 _VK_NAMES: dict[int, str] = {
+    0x10: "Shift", 0x11: "Ctrl", 0x12: "Alt", 0x5B: "Win",
+    0xA6: "Browser Back", 0xA7: "Browser Forward",
+    0xAD: "Mute", 0xAE: "Volume Down", 0xAF: "Volume Up",
+    0xB0: "Next Track", 0xB1: "Previous Track", 0xB2: "Stop", 0xB3: "Play/Pause",
     0x08: "Backspace",
     0x09: "Tab",
     0x0D: "Enter",
@@ -101,11 +105,69 @@ for _c in range(ord("A"), ord("Z") + 1):
     _VK_NAMES[_c] = chr(_c)
 for _c in range(ord("0"), ord("9") + 1):
     _VK_NAMES[_c] = chr(_c)
+    _VK_NAMES[0x60 + _c - ord("0")] = "Num " + chr(_c)
+
+_MODIFIERS = ("key:0x11", "key:0x12", "key:0x10", "key:0x5b")
+_MODIFIER_VKS = {0xA0: 0x10, 0xA1: 0x10, 0xA2: 0x11, 0xA3: 0x11, 0xA4: 0x12, 0xA5: 0x12, 0x5C: 0x5B}
+_MOUSE_LABELS = {
+    "mouse:left": "Left click", "mouse:right": "Right click", "mouse:middle": "Middle Click",
+    "mouse:xbutton1": "MB4", "mouse:xbutton2": "MB5",
+    "mouse:wheelup": "Wheel ↑", "mouse:wheeldown": "Wheel ↓",
+    "mouse:wheelleft": "Wheel ←", "mouse:wheelright": "Wheel →",
+}
+
+
+def key_binding(vk: int) -> str:
+    return f"key:0x{_MODIFIER_VKS.get(vk, vk):02x}"
+
+
+def chord(parts) -> str:
+    """Order physical inputs consistently, regardless of which was pressed first."""
+    return "+".join([m for m in _MODIFIERS if m in parts] + sorted(set(parts).difference(_MODIFIERS)))
+
+
+def normalize_trigger(binding: str) -> str:
+    if not isinstance(binding, str):
+        return ""
+    binding = binding.lower().strip()
+    if binding == "none":
+        return binding
+    parts = set()
+    for token in binding.split("+"):
+        token = token.strip()
+        if token.startswith("key:"):
+            try:
+                vk = int(token[4:], 0)
+            except ValueError:
+                return ""
+            if not 1 <= vk <= 254:
+                return ""
+            token = key_binding(vk)
+        elif re.fullmatch(r"mouse:xbutton:[1-9][0-9]{0,4}", token):
+            number = int(token.rsplit(":", 1)[1])
+            if number > 65535:
+                return ""
+            if number <= 2:
+                token = f"mouse:xbutton{number}"
+        elif token not in _MOUSE_LABELS:
+            return ""
+        if token in parts:
+            return ""
+        parts.add(token)
+    if parts == {"mouse:left"} or sum(p.startswith("mouse:wheel") for p in parts) > 1:
+        return ""
+    return chord(parts)
 
 
 def format_trigger_label(binding: str, short: bool = False) -> str:
     """Human-readable label for a mouse or keyboard trigger binding string."""
-    b = (binding or "").strip().lower()
+    b = normalize_trigger(binding)
+    if "+" in b:
+        return " + ".join(_part_label(part, True) for part in b.split("+"))
+    return _part_label(b, short)
+
+
+def _part_label(b: str, short: bool) -> str:
     if b == "mouse:xbutton1":
         return "MB4" if short else "MB4 (Side Back)"
     if b == "mouse:xbutton2":
@@ -113,8 +175,9 @@ def format_trigger_label(binding: str, short: bool = False) -> str:
     if b == "mouse:middle":
         return "Middle Click" if short else "Mouse Middle Button"
     if b.startswith("mouse:xbutton:"):
-        num = b.split(":", 2)[2]
-        return f"Mouse X{num}" if short else f"Mouse XButton {num}"
+        return f"MB{int(b.split(':', 2)[2]) + 3}"
+    if b in _MOUSE_LABELS:
+        return _MOUSE_LABELS[b]
     if b.startswith("key:"):
         raw = b.split(":", 1)[1]
         try:
@@ -125,25 +188,11 @@ def format_trigger_label(binding: str, short: bool = False) -> str:
             return raw.upper()
     if not b or b == "none":
         return "Unbound"
-    return binding
+    return b
 
 
 def is_valid_trigger(binding: str) -> bool:
-    b = (binding or "").strip().lower()
-    if b in ("mouse:xbutton1", "mouse:xbutton2", "mouse:middle", "none"):
-        return True
-    if b.startswith("mouse:xbutton:"):
-        try:
-            return int(b.split(":", 2)[2]) >= 1
-        except ValueError:
-            return False
-    if b.startswith("key:"):
-        try:
-            vk = int(b.split(":", 1)[1], 0)
-            return 1 <= vk <= 254
-        except ValueError:
-            return False
-    return False
+    return bool(normalize_trigger(binding))
 
 
 def resolve_voices_dir() -> Path:
@@ -196,6 +245,17 @@ def clamp_float(value: float, low: float, high: float, default: float) -> float:
     return max(low, min(high, v))
 
 
+def voice_sources(values) -> list[str]:
+    """Keep the first spelling of each preset name or Windows file path."""
+    if not isinstance(values, list):
+        return []
+    result = {}
+    for source in values:
+        if isinstance(source, str) and source.strip():
+            result.setdefault(os.path.normcase(source), source)
+    return list(result.values())
+
+
 @dataclass
 class ReaderSettings:
     voice: str = DEFAULT_VOICE
@@ -210,6 +270,7 @@ class ReaderSettings:
     hover_color: str = DEFAULT_TINT
     follow_style: str = "on_screen"
     auto_scroll: bool = True
+    scroll_return_delay: float = 2.0
     earcons_enabled: bool = True
     read_trigger: str = DEFAULT_READ_TRIGGER
     pause_trigger: str = DEFAULT_PAUSE_TRIGGER
@@ -222,8 +283,24 @@ class ReaderSettings:
     start_with_windows: bool = True
     blob_pos: list[int] | None = None
     reader_rect: list[int] | None = None
+    favorite_voices: list[str] = field(default_factory=list)
+    recent_voices: list[str] = field(default_factory=list)
+
+    def remember_voice(self, source: str) -> bool:
+        recent = voice_sources([source, *self.recent_voices])[:3]
+        if recent == self.recent_voices:
+            return False
+        self.recent_voices = recent
+        return True
+
+    def forget_voice(self, source: str) -> None:
+        key = os.path.normcase(source)
+        self.favorite_voices = [s for s in self.favorite_voices if os.path.normcase(s) != key]
+        self.recent_voices = [s for s in self.recent_voices if os.path.normcase(s) != key]
 
     def sanitize(self) -> "ReaderSettings":
+        self.favorite_voices = voice_sources(self.favorite_voices)
+        self.recent_voices = voice_sources(self.recent_voices)[:3]
         self.speed = round(clamp_float(self.speed, 0.5, 2.5, 1.0), 2)
         self.volume = round(clamp_float(self.volume, 0.0, 1.0, 0.9), 2)
         self.muted = bool(self.muted)
@@ -242,11 +319,10 @@ class ReaderSettings:
         if self.follow_style not in VALID_FOLLOW_STYLES:
             self.follow_style = "on_screen"
         self.auto_scroll = bool(self.auto_scroll)
+        self.scroll_return_delay = round(clamp_float(self.scroll_return_delay, 0.5, 30.0, 2.0), 1)
         self.earcons_enabled = bool(self.earcons_enabled)
-        if not is_valid_trigger(self.read_trigger):
-            self.read_trigger = DEFAULT_READ_TRIGGER
-        if not is_valid_trigger(self.pause_trigger):
-            self.pause_trigger = DEFAULT_PAUSE_TRIGGER
+        self.read_trigger = normalize_trigger(self.read_trigger) or DEFAULT_READ_TRIGGER
+        self.pause_trigger = normalize_trigger(self.pause_trigger) or DEFAULT_PAUSE_TRIGGER
         if self.read_swallow_mode not in VALID_SWALLOW_MODES:
             self.read_swallow_mode = "when_active"
         try:

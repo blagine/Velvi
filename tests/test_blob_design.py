@@ -423,7 +423,9 @@ def test_visualizer_uses_the_audible_block(monkeypatch):
         out = np.zeros((1024, 1), np.float32)
         player._audio_callback(out, 1024, timing, None)
         assert player.get_visualizer_frame()[0] == 0.0
+        assert not player.get_timeline()["speech_started"]
         clock.monotonic = lambda: 10.085
+        assert player.get_timeline()["speech_started"]
         # Include the short fade-in applied by the player on startup.
         assert np.max(out) > 0
         assert player.get_visualizer_frame()[0] == pytest.approx(np.sqrt(np.mean(out ** 2)))
