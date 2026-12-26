@@ -105,9 +105,10 @@ def test_settings_roundtrip_and_sanitization(tmp_path: Path):
     assert mig.read_swallow_mode == "never"
     assert mig.read_trigger == "mouse:xbutton1"
 
-    assert "Btn 5" in format_trigger_label("mouse:xbutton1")
-    assert "Btn 6" in format_trigger_label("mouse:xbutton2")
-    assert format_trigger_label("mouse:xbutton2", short=True) == "Mouse 6"
+    assert format_trigger_label("mouse:xbutton1") == "MB4 (Side Back)"
+    assert format_trigger_label("mouse:xbutton2") == "MB5 (Side Forward)"
+    assert format_trigger_label("mouse:xbutton1", short=True) == "MB4"
+    assert format_trigger_label("mouse:xbutton2", short=True) == "MB5"
     assert format_trigger_label("key:0x75") == "F6"
 
 

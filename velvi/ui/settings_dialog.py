@@ -60,8 +60,8 @@ from ..voices import (
 log = logging.getLogger("velvi.settings")
 
 _TRIGGER_PRESETS = [
-    ("Mouse Side 2 (Btn 6 / Forward)", "mouse:xbutton2"),
-    ("Mouse Side 1 (Btn 5 / Back)", "mouse:xbutton1"),
+    ("MB5 (Side Forward)", "mouse:xbutton2"),
+    ("MB4 (Side Back)", "mouse:xbutton1"),
     ("Mouse Middle Button", "mouse:middle"),
     ("F6", "key:0x75"),
     ("F5", "key:0x74"),
@@ -389,8 +389,8 @@ class SettingsDialog(QDialog):
         lay.setSpacing(12)
 
         note = QLabel(
-            "Default triggers are Mouse Side 2 (Button 6 / Forward) for Read/Stop and "
-            "Mouse Side 1 (Button 5 / Back) for Pause/Resume. Click 'Record…' to bind "
+            "Default triggers are MB5 (Side Forward) for Read/Stop and "
+            "MB4 (Side Back) for Pause/Resume. Click 'Record…' to bind "
             "any mouse side button or keyboard key live."
         )
         note.setWordWrap(True)
@@ -449,7 +449,7 @@ class SettingsDialog(QDialog):
         self._capture_hint.setStyleSheet("color: #7CC2FF; font-weight: 600;")
         lay.addWidget(self._capture_hint)
 
-        reset_trig_btn = QPushButton("Reset Triggers to Mouse 5 / Mouse 6")
+        reset_trig_btn = QPushButton("Reset Triggers to MB4 / MB5")
         reset_trig_btn.clicked.connect(self._reset_default_triggers)
         lay.addWidget(reset_trig_btn, alignment=Qt.AlignmentFlag.AlignLeft)
         lay.addStretch(1)
@@ -831,7 +831,7 @@ class SettingsDialog(QDialog):
         self._sync_combo_binding(self._read_combo, self._read_trigger)
         self._sync_combo_binding(self._pause_combo, self._pause_trigger)
         self._swallow_combo.setCurrentIndex(0)
-        self._capture_hint.setText("Reset to Mouse Side 2 (Read/Stop) and Mouse Side 1 (Pause/Resume).")
+        self._capture_hint.setText("Reset to MB5 (Read/Stop) and MB4 (Pause/Resume).")
 
     def _reset_positions(self) -> None:
         self._original.blob_pos = None

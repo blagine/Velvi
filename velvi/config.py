@@ -103,9 +103,9 @@ def format_trigger_label(binding: str, short: bool = False) -> str:
     """Human-readable label for a mouse or keyboard trigger binding string."""
     b = (binding or "").strip().lower()
     if b == "mouse:xbutton1":
-        return "Mouse 5" if short else "Mouse Side 1 (Btn 5 / Back)"
+        return "MB4" if short else "MB4 (Side Back)"
     if b == "mouse:xbutton2":
-        return "Mouse 6" if short else "Mouse Side 2 (Btn 6 / Forward)"
+        return "MB5" if short else "MB5 (Side Forward)"
     if b == "mouse:middle":
         return "Middle Click" if short else "Mouse Middle Button"
     if b.startswith("mouse:xbutton:"):

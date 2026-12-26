@@ -149,8 +149,8 @@ class BlobWidget(QWidget):
         self._hovered_dismiss = False
         self._hovered_settings = False
         self._hovered_blob = False
-        self._read_label = "Mouse 6"
-        self._pause_label = "Mouse 5"
+        self._read_label = "MB5"
+        self._pause_label = "MB4"
         self._scrubber_hover_u: float | None = None
 
         # Drag / scrub interaction state
