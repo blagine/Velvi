@@ -23,6 +23,7 @@ class ReaderTray(QSystemTrayIcon):
     """Background system tray control for Velvi."""
 
     open_settings_requested = Signal()
+    welcome_requested = Signal()
     highlight_mode_selected = Signal(str)
     follow_style_selected = Signal(str)
     auto_scroll_toggled = Signal(bool)
@@ -56,6 +57,8 @@ class ReaderTray(QSystemTrayIcon):
         settings_action = QAction("Open Settings…", menu)
         settings_action.triggered.connect(self.open_settings_requested.emit)
         menu.addAction(settings_action)
+        welcome = menu.addAction("Getting started…")
+        welcome.triggered.connect(self.welcome_requested.emit)
 
         # Highlight mode submenu
         hl_menu = menu.addMenu("Highlight Mode")

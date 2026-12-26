@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QProgressBar, QSlider, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 from .pulse import pulse_icon
+from .highlight_controls import ArtEditor, HighlightPreview
 from .settings_widgets import (
     AudioDrop, Choice, ElidedLabel, Stepper, STYLE, Switch, VelviEye, VoiceMark, WaveArt, button,
     VelviWordmark, icon, label, row, scroll_page, section,
@@ -134,6 +135,7 @@ class SettingsDialog(QDialog):
             ("Voices", "voices", self._build_voices_tab()),
             ("Shortcuts", "keys", self._build_triggers_tab()),
             ("Playback", "playback", self._build_playback_tab()),
+            ("Highlights", "spark", self._build_highlights_tab()),
             ("Engine", "engine", self._build_engine_tab()),
         )):
             self._tabs.addWidget(page)
@@ -168,6 +170,8 @@ class SettingsDialog(QDialog):
         main.addWidget(footer)
         root.addLayout(main, 1)
         self._refresh_voice_list()
+        self._spoken_art.changed.connect(self._update_actions)
+        self._hover_art.changed.connect(self._update_actions)
         for widget in self.findChildren(QWidget):
             if isinstance(widget, (QSpinBox, QDoubleSpinBox, QSlider)):
                 widget.valueChanged.connect(self._update_actions)
@@ -176,6 +180,9 @@ class SettingsDialog(QDialog):
             elif isinstance(widget, Choice):
                 widget.currentIndexChanged.connect(self._update_actions)
         self._update_actions()
+
+    def show_shortcuts(self):
+        self._select_page(1)
 
     def _select_page(self, index):
         if index == 0 and self._tabs.currentIndex() == 0:
@@ -408,6 +415,22 @@ class SettingsDialog(QDialog):
         row(form, "Start and stop sounds", self._chk_earcons)
         self._chk_dismiss = Switch(self._original.dismiss_on_finish)
         row(form, "Hide the player when reading ends", self._chk_dismiss)
+        form.addStretch()
+        return page
+
+    def _build_highlights_tab(self):
+        s = self._original
+        self._spoken_art = ArtEditor("Spoken text", s.highlight_style, s.highlight_color)
+        self._hover_art = ArtEditor("Cursor hover", s.hover_style, s.hover_color, hover=True)
+        reset = button("Reset", self._spoken_art.reset, "Ghost", "reset")
+        reset.clicked.connect(self._hover_art.reset)
+        page, layout = self._header("Highlights", "Move your cursor over the sample to try both styles.", reset)
+        layout.addWidget(HighlightPreview(self._spoken_art, self._hover_art))
+        scroll, form = scroll_page()
+        layout.addWidget(scroll)
+        form.addWidget(self._spoken_art)
+        form.addSpacing(24)
+        form.addWidget(self._hover_art)
         form.addStretch()
         return page
 
@@ -879,6 +902,10 @@ class SettingsDialog(QDialog):
         updated.volume = round(self._vol_slider.value() / 100.0, 2)
         updated.soften_sibilance = self._soften.isChecked()
         updated.highlight_mode = str(self._hl_combo.currentData())
+        updated.highlight_style = self._spoken_art.selected_style
+        updated.hover_style = self._hover_art.selected_style
+        updated.highlight_color = self._spoken_art.color
+        updated.hover_color = self._hover_art.color
         updated.follow_style = str(self._style_combo.currentData())
         updated.reader_font_size = int(self._font_spin.value())
         updated.auto_scroll = self._chk_autoscroll.isChecked()
@@ -897,7 +924,7 @@ class SettingsDialog(QDialog):
         busy = self._mic.recording or self._prompt_busy
         for i in range(3):
             self._methods.button(i).setEnabled(not busy)
-        for i in range(1, 4):
+        for i in range(1, self._tabs.count()):
             self._nav.button(i).setEnabled(not busy)
         for field in (self._gen_desc, self._gen_gender, self._gen_emotion, self._gen_speed, self._gen_pitch):
             field.setEnabled(not busy)

@@ -471,3 +471,30 @@ def test_spoken_and_hover_word_tints_have_no_border_or_double_paint():
     overlay.set_hovered((0, 0))
     assert render().pixelColor(50, 24).alpha() == 92
     overlay.close()
+
+
+def test_all_highlight_styles_render_separate_spoken_and_hover_colors():
+    from velvi.config import HIGHLIGHT_STYLES, ReaderSettings
+
+    app = QApplication.instance() or QApplication([])
+    overlay = InPlaceHighlightOverlay()
+    overlay.set_word_rects(
+        {(0, 0): QRectF(20, 15, 60, 18), (1, 0): QRectF(110, 15, 60, 18)},
+        QRectF(0, 0, 190, 50),
+    )
+    overlay.set_hovered((1, 0))
+    for mode in ("word", "sentence"):
+        overlay.set_active(mode, 0, 0)
+        shapes = set()
+        for style in HIGHLIGHT_STYLES:
+            overlay.set_appearance(ReaderSettings(highlight_style=style, hover_style=style,
+                                                  highlight_color="#ff0000", hover_color="#00ff00"))
+            image = QImage(190, 50, QImage.Format_RGBA8888)
+            image.fill(0)
+            overlay.render(image)
+            pixels = np.frombuffer(image.constBits(), np.uint8).reshape(50, 190, 4)
+            assert pixels[:, :95, 0].any() and not pixels[:, :95, 1].any()
+            assert pixels[:, 95:, 1].any() and not pixels[:, 95:, 0].any()
+            shapes.add(pixels[:, :, 3].tobytes())
+        assert len(shapes) == 5
+    overlay.close()

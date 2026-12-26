@@ -94,10 +94,27 @@ def align_passage(aligner, segments: list[TextSegment], pcm: np.ndarray, rate: i
 
 class WordAligner:
     def __init__(self):
+        import torch
         import torchaudio
 
         bundle = torchaudio.pipelines.WAV2VEC2_ASR_BASE_960H
-        self.model = bundle.get_model(dl_kwargs={"progress": False})
+        # Map the installed checkpoint instead of initializing a full model
+        # and then copying another 360 MiB of weights into it. Retain the
+        # stock loader for other torchaudio versions or older checkpoints.
+        try:
+            path = Path(torch.hub.get_dir()) / "checkpoints" / Path(bundle._path).name
+            with torch.device("meta"):
+                model = torchaudio.models.wav2vec2_model(**bundle._params)
+            weights = torch.load(path, weights_only=True, map_location="cpu", mmap=True)
+            # Match the ASR bundle's removal of non-speech dictionary entries.
+            for key in ("aux.weight", "aux.bias"):
+                rows = weights[key]
+                weights[key] = rows[[i for i in range(len(rows)) if i not in bundle._remove_aux_axis]]
+            model.load_state_dict(weights, assign=True)
+            self.model = model.eval()
+        except (AttributeError, KeyError, TypeError, OSError, RuntimeError, ValueError) as exc:
+            log.warning("Using standard word timing loader: %s", exc)
+            self.model = bundle.get_model(dl_kwargs={"progress": False})
         self.labels = {ch: i for i, ch in enumerate(bundle.get_labels())}
         self.rate = int(bundle.sample_rate)
 

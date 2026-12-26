@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 import math
 
@@ -24,6 +25,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..config import ReaderSettings
 from ..text_segments import TextSegment
 from .word_tint import paint_word_tint
 
@@ -52,6 +54,7 @@ class WordFlowWidget(QWidget):
         self._active_word = -1
         self._hovered_key: tuple[int, int] | None = None
         self._highlight_mode = "word"
+        self.appearance = ReaderSettings()
         self._layout_width = 0
 
         self._font = QFont("Segoe UI", 12)
@@ -143,8 +146,16 @@ class WordFlowWidget(QWidget):
         total_h = int(math.ceil(y + line_h + self._pad_y + 10.0))
         self.setMinimumHeight(max(100, total_h))
 
+    def _words_between(self, top: float, bottom: float):
+        # Layout runs top to bottom and every line has the same height.
+        # Include padding for anti-aliasing and the larger click target.
+        words = self._laid_words
+        first = bisect_left(words, top - 4, key=lambda w: w.rect.bottom())
+        end = bisect_right(words, bottom + 4, lo=first, key=lambda w: w.rect.top())
+        return words[first:end]
+
     def _hit_test(self, pos: QPointF) -> _LaidWord | None:
-        for lw in self._laid_words:
+        for lw in self._words_between(pos.y(), pos.y()):
             if lw.rect.adjusted(-3.0, -3.0, 3.0, 3.0).contains(pos):
                 return lw
         return None
@@ -185,21 +196,25 @@ class WordFlowWidget(QWidget):
             p.end()
             return
 
-        # 1. Sentence highlight band (when mode == 'sentence')
+        art = self.appearance
         if self._highlight_mode == "sentence" and self._active_seg in self._seg_words:
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(46, 148, 255, 58))
+            lines = {}
             for lw in self._seg_words[self._active_seg]:
-                p.drawRoundedRect(lw.rect.adjusted(-3.5, -2.0, 3.5, 2.0), 5.0, 5.0)
+                y = lw.rect.top()
+                lines[y] = lines[y].united(lw.rect) if y in lines else lw.rect
+            for line in lines.values():
+                paint_word_tint(p, line, style=art.highlight_style, color=art.highlight_color)
 
         active = (self._active_seg, self._active_word) if self._highlight_mode == "word" else None
         if self._highlight_mode != "off" and self._hovered_key != active and self._hovered_key in self._word_lookup:
-            paint_word_tint(p, self._word_lookup[self._hovered_key].rect, hover=True)
+            paint_word_tint(p, self._word_lookup[self._hovered_key].rect, hover=True,
+                            style=art.hover_style, color=art.hover_color)
         if active in self._word_lookup:
-            paint_word_tint(p, self._word_lookup[active].rect)
+            paint_word_tint(p, self._word_lookup[active].rect, style=art.highlight_style, color=art.highlight_color)
 
         # 4. Crisp text pass
-        for lw in self._laid_words:
+        dirty = _event.rect()
+        for lw in self._words_between(dirty.top(), dirty.bottom()):
             is_active_word = (
                 self._highlight_mode == "word"
                 and lw.seg_idx == self._active_seg
@@ -272,6 +287,7 @@ class ReaderOverlayWidget(QWidget):
         self._auto_scroll = True
         self._user_scrolled_away = False
         self._programmatic_scroll = False
+        self._last_status = None
         self._scroll_quiet = QTimer(self)
         self._scroll_quiet.setSingleShot(True)
         self._scroll_quiet.setInterval(180)
@@ -435,7 +451,14 @@ class ReaderOverlayWidget(QWidget):
     def set_font_size(self, pt: int) -> None:
         self._flow.set_font_size(pt)
 
+    def set_appearance(self, settings: ReaderSettings):
+        self._flow.appearance = settings
+        self._flow.update()
+
     def set_status(self, state: str, error_text: str = "") -> None:
+        if self._last_status == (state, error_text):
+            return
+        self._last_status = state, error_text
         labels = {
             "idle": ("Idle", "#7B8A9C"),
             "capturing": ("Capturing…", "#64B5F6"),

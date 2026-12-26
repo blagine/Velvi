@@ -554,9 +554,9 @@ def test_blob_and_overlay_ui_offscreen():
     assert settings_emitted == [True]
     blob._hovered_settings = False
 
-    # Settings Studio instantiates all 4 tabs cleanly
+    # Settings Studio instantiates all five tabs cleanly
     dlg = SettingsDialog(ReaderSettings(), ["anna", "alba"], normalizer_mode="GPU")
-    assert dlg._tabs.count() == 4
+    assert dlg._tabs.count() == 5
     dlg.close()
     overlay.close()
     blob.close()

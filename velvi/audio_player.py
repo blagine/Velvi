@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+from itertools import accumulate
 import io
 import logging
 from pathlib import Path
@@ -112,6 +113,7 @@ class SegmentAudioPlayer:
         self._on_finished = on_finished
 
         self._segments: list[TextSegment] = []
+        self._offsets: list[float] = []
         self._raw_pcm: dict[int, np.ndarray] = {}
         self._stretched_cache: dict[tuple[int, float], np.ndarray] = {}
         self._stretch_inflight: set[tuple[int, float]] = set()
@@ -158,6 +160,7 @@ class SegmentAudioPlayer:
             self._stream.start()
         except Exception as exc:
             log.exception("Failed to open sounddevice OutputStream: %s", exc)
+            self._close_stream()
             self._state = "error"
             self._error_text = f"Audio error: {exc}"
 
@@ -194,10 +197,11 @@ class SegmentAudioPlayer:
         self._fade = self._attack
 
     def start_session(self, segments: list[TextSegment], session_id: int,
-                      *, start_cue: np.ndarray | None = None) -> None:
+                      *, start_cue: np.ndarray | None = None, resume_from: dict | None = None) -> None:
         with self._lock:
             self._session_id = session_id
             self._segments = segments
+            self._offsets.clear()
             self._clear_output_locked()
             self._pending_word = None
             self._raw_pcm.clear()
@@ -206,7 +210,8 @@ class SegmentAudioPlayer:
             self._stretch_queue.clear()
             self._active_seg = 0
             self._sample_cursor = 0
-            self._stop_tail = np.empty(0, dtype=np.float32)
+            if resume_from is None:
+                self._stop_tail = np.empty(0, dtype=np.float32)
             self._cue = start_cue if start_cue is not None else np.empty(0, dtype=np.float32)
             self.cue_start = None if self._cue.size else time.monotonic()
             self._attack_locked()
@@ -214,6 +219,20 @@ class SegmentAudioPlayer:
             self._finished_emitted = False
             self._error_text = ""
             self._state = "preparing" if segments else "idle"
+            if resume_from and segments:
+                # Keep the audible word, not a sample offset from the old voice.
+                self._active_seg = max(0, min(resume_from["active_seg"], len(segments) - 1))
+                word = resume_from["active_word"]
+                if 0 <= word < len(segments[self._active_seg].words):
+                    self._pending_word = word
+                if resume_from["state"] == "finished":
+                    self._state = "finished"
+                    self._active_seg = len(segments)
+                    self._pending_word = None
+                elif resume_from["state"] == "paused" or resume_from.get("pause_pending"):
+                    self._state = "paused"
+                else:
+                    self._state = "buffering"
         self._ensure_stream()
 
     def stop(self) -> None:
@@ -232,6 +251,7 @@ class SegmentAudioPlayer:
             self._session_id += 1
             self._cue = np.empty(0, dtype=np.float32)
             self._segments = []
+            self._offsets.clear()
             self._clear_output_locked()
             self._pending_word = None
             self._raw_pcm.clear()
@@ -258,12 +278,13 @@ class SegmentAudioPlayer:
             if session_id != self._session_id:
                 return
             self._raw_pcm[seg_idx] = pcm
+            self._offsets.clear()  # Arrival replaces an estimated duration.
             speed_to_prepare = self._speed
             if abs(speed_to_prepare - 1.0) <= 1e-3:
                 if self._state in ("preparing", "buffering") and seg_idx == self._active_seg:
                     self._state = "playing"
                     self._attack_locked()
-            else:
+            elif self._active_seg <= seg_idx <= self._active_seg + 2:
                 self._enqueue_stretch_locked(seg_idx, speed_to_prepare)
 
     def _enqueue_stretch_locked(self, seg_idx: int, speed: float) -> None:
@@ -282,7 +303,7 @@ class SegmentAudioPlayer:
 
     def _stretch_worker(self) -> None:
         while not self._stretch_stop.is_set():
-            self._stretch_event.wait(timeout=0.2)
+            self._stretch_event.wait()
             self._stretch_event.clear()
             while not self._stretch_stop.is_set():
                 with self._lock:
@@ -310,15 +331,18 @@ class SegmentAudioPlayer:
                     log.exception("time_stretch failed (seg=%d, speed=%.2f): %s", seg_idx, speed, exc)
                     stretched = raw
                 with self._lock:
-                    self._stretch_inflight.discard((seg_idx, speed))
                     if session_id != self._session_id:
                         continue
+                    self._stretch_inflight.discard((seg_idx, speed))
+                    if speed != self._speed:
+                        continue
                     self._stretched_cache[(seg_idx, speed)] = stretched
-                    # Cap cache gently (keep active & nearby items)
-                    if len(self._stretched_cache) > 96:
-                        oldest = next(iter(self._stretched_cache))
-                        if oldest[0] != self._active_seg:
-                            self._stretched_cache.pop(oldest, None)
+                    # Originals remain seekable. Keep only a few stretched
+                    # copies and never evict the current or next sentence.
+                    if len(self._stretched_cache) > 8:
+                        oldest = next(k for k in self._stretched_cache
+                                      if k[0] not in (self._active_seg, self._active_seg + 1))
+                        del self._stretched_cache[oldest]
                     if (
                         self._state in ("preparing", "buffering")
                         and seg_idx == self._active_seg
@@ -549,6 +573,10 @@ class SegmentAudioPlayer:
                 ratio = max(0.0, min(1.0, self._sample_cursor / est_len))
 
             self._speed = new_speed
+            for key in self._stretch_queue:
+                self._stretch_inflight.discard(key)
+            self._stretch_queue.clear()
+            self._stretched_cache.clear()
             if self._active_seg in self._raw_pcm:
                 raw_len = self._raw_pcm[self._active_seg].shape[0]
                 new_len = int(round(raw_len / new_speed)) if abs(new_speed - 1.0) > 1e-3 else raw_len
@@ -561,6 +589,14 @@ class SegmentAudioPlayer:
                         self._state = "buffering"
                 if self._state == "buffering" and self._get_pcm_locked(self._active_seg) is not None:
                     self._state = "playing"
+
+    def _timeline_offsets_locked(self) -> list[float]:
+        # Many display ticks share one set of timings, even across a seek.
+        if not self._offsets:
+            self._offsets = list(accumulate((s.duration_s for s in self._segments), initial=0.0))
+            self._exact = all(s.actual_duration_s is not None for s in self._segments)
+            self._buffered = sum(self._segments[i].duration_s for i in self._raw_pcm)
+        return self._offsets
 
     def seek_to_time(self, target_s: float) -> None:
         """Seek to a timestamp (in displayed/speed-adjusted seconds)."""
@@ -589,7 +625,7 @@ class SegmentAudioPlayer:
         with self._lock:
             if not self._segments:
                 return
-            total_s = sum(seg.duration_s for seg in self._segments) / self._speed
+            total_s = self._timeline_offsets_locked()[-1] / self._speed
         self.seek_to_time(max(0.0, min(1.0, frac)) * total_s)
 
     def seek_to_word(self, seg_idx: int, word_idx: int) -> None:
@@ -668,20 +704,19 @@ class SegmentAudioPlayer:
                     "muted": self._muted,
                 }
 
-            total_base_s = sum(s.duration_s for s in segs)
-            is_exact = all(s.actual_duration_s is not None for s in segs)
+            offsets = self._timeline_offsets_locked()
+            total_base_s = offsets[-1]
+            is_exact = self._exact
             total_s = total_base_s / speed
 
-            # Contiguous buffered fraction from index 0 (and total ready fraction for visual)
-            ready_base_s = sum(s.duration_s for s in segs if s.index in self._raw_pcm)
-            buffered_frac = ready_base_s / max(total_base_s, 1e-6)
+            buffered_frac = self._buffered / max(total_base_s, 1e-6)
 
             now = time.monotonic()
             while len(self._output) > 1 and self._output[1].start <= now:
                 self._output.popleft()
             audible = self._output[0] if self._output else None
             active_seg = audible.segment if audible else min(self._active_seg, len(segs) - 1)
-            elapsed_base_s = sum(s.duration_s for s in segs[:active_seg])
+            elapsed_base_s = offsets[active_seg]
             seg = segs[active_seg]
             local_base_s = 0.0
 
@@ -728,22 +763,33 @@ class SegmentAudioPlayer:
                 "buffered_frac": max(0.0, min(1.0, buffered_frac)),
                 "active_seg": active_seg,
                 "at_end": self._active_seg >= len(segs),
+                "pause_pending": self._pause_pending,
                 "active_word": active_word,
                 "speed": speed,
                 "volume": self._volume,
                 "muted": self._muted,
             }
 
+    def release_idle_stream(self) -> None:
+        # Called on the GUI thread, like start_session. Do not hold the
+        # callback lock while PortAudio waits for the last block.
+        with self._lock:
+            if self._state != "idle":
+                return
+        self._close_stream()
+
+    def _close_stream(self) -> None:
+        if self._stream is not None:
+            try:
+                self._stream.close()
+            except Exception:
+                log.warning("Could not close the audio stream", exc_info=True)
+            self._stream = None
+
     def close(self) -> None:
         self.stop()
         self._stretch_stop.set()
         self._stretch_event.set()
-        if self._stream is not None:
-            try:
-                self._stream.stop()
-                self._stream.close()
-            except Exception:
-                pass
-            self._stream = None
+        self._close_stream()
         if self._stretch_thread.is_alive():
             self._stretch_thread.join(timeout=1.0)

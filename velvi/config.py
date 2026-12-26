@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 import json
 import os
+import re
 from pathlib import Path
 import tempfile
 
@@ -58,6 +59,8 @@ FALLBACK_PRESETS = [
 ]
 
 VALID_HIGHLIGHT_MODES = ("word", "sentence", "off")
+HIGHLIGHT_STYLES = ("soft", "classic", "brush", "orbit", "wave")
+DEFAULT_TINT = "#1c94ff"
 VALID_FOLLOW_STYLES = ("on_screen", "popup")
 VALID_SWALLOW_MODES = ("when_active", "always", "never")
 VALID_CODECS = ("48k", "24k")
@@ -201,6 +204,10 @@ class ReaderSettings:
     muted: bool = False
     soften_sibilance: bool = True
     highlight_mode: str = "word"
+    highlight_style: str = "soft"
+    hover_style: str = "soft"
+    highlight_color: str = DEFAULT_TINT
+    hover_color: str = DEFAULT_TINT
     follow_style: str = "on_screen"
     auto_scroll: bool = True
     earcons_enabled: bool = True
@@ -223,6 +230,15 @@ class ReaderSettings:
         self.soften_sibilance = bool(self.soften_sibilance)
         if self.highlight_mode not in VALID_HIGHLIGHT_MODES:
             self.highlight_mode = "word"
+        for field in ("highlight_style", "hover_style"):
+            if getattr(self, field) == "spark":
+                setattr(self, field, "classic")
+            elif getattr(self, field) not in HIGHLIGHT_STYLES:
+                setattr(self, field, "soft")
+        for field in ("highlight_color", "hover_color"):
+            value = getattr(self, field)
+            valid = isinstance(value, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", value)
+            setattr(self, field, value.lower() if valid else DEFAULT_TINT)
         if self.follow_style not in VALID_FOLLOW_STYLES:
             self.follow_style = "on_screen"
         self.auto_scroll = bool(self.auto_scroll)

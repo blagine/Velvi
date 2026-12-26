@@ -5,13 +5,14 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from dataclasses import replace
 
-from PySide6.QtCore import QObject, QPointF, QRectF, QTimer, Signal
+from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QCursor, QGuiApplication
 from PySide6.QtWidgets import QApplication
 
 from .audio_player import EarconPlayer, SegmentAudioPlayer
-from .config import ReaderSettings, format_trigger_label, load_settings, save_settings
+from .config import SETTINGS_PATH, ReaderSettings, format_trigger_label, load_settings, save_settings
 from .screen_locator import (
     LocateResult,
     capture_window_image,
@@ -32,14 +33,11 @@ from .ui.highlight_overlay import InPlaceHighlightOverlay
 from .ui.reader_overlay import ReaderOverlayWidget
 from .ui.settings_dialog import SettingsDialog
 from .ui.tray import ReaderTray
+from .ui.welcome import WelcomeDialog
 
 log = logging.getLogger("velvi.controller")
 
-_SAMPLE_TEXT = (
-    "Welcome to Velvi. Highlight any text in your browser, code editor, or PDF viewer, "
-    "and press your read trigger to hear it aloud at forty-eight kilohertz with LavaSR enhancement. "
-    "Press your pause trigger anytime to pause and resume seamlessly while dictating."
-)
+_SAMPLE_TEXT = "Hi, I'm Velvi. Select a few lines on your screen, and I'll read them aloud. Watch the words light up as I speak."
 
 
 class ReaderController(QObject):
@@ -48,6 +46,7 @@ class ReaderController(QObject):
     _sig_pause_toggle = Signal()
     _sig_read_trigger = Signal()
     _sig_engine_status = Signal(str, str)
+    _sig_engine_progress = Signal(int)
     _sig_captured_text = Signal(str)
     _sig_synth_error = Signal(int, str)
     _sig_playback_finished = Signal()
@@ -83,6 +82,11 @@ class ReaderController(QObject):
         self._capturing = False
         self._settings_dlg: SettingsDialog | None = None
         self._engine_loading = False
+        self._engine_status = ("loading", "Starting Velvi…")
+        self._engine_progress = -1
+        self._loading_config = None
+        self._welcome: WelcomeDialog | None = None
+        self._pending_read: tuple[str, bool] | None = None
 
         # Pre-capture & in-place highlight tracking
         self._pending_host_hwnd: int = 0
@@ -119,6 +123,8 @@ class ReaderController(QObject):
         )
         self.inplace_overlay = InPlaceHighlightOverlay()
         self.popup_overlay = ReaderOverlayWidget()
+        self.inplace_overlay.set_appearance(self.settings)
+        self.popup_overlay.set_appearance(self.settings)
         self.popup_overlay.set_font_size(self.settings.reader_font_size)
         self.tray = ReaderTray(
             highlight_mode=self.settings.highlight_mode,
@@ -131,6 +137,7 @@ class ReaderController(QObject):
         self._sig_pause_toggle.connect(self._handle_pause_toggle)
         self._sig_read_trigger.connect(self._handle_read_trigger)
         self._sig_engine_status.connect(self._engine_status_changed)
+        self._sig_engine_progress.connect(self._engine_progress_changed)
         self._sig_captured_text.connect(self._on_text_captured)
         self._sig_synth_error.connect(self._on_synth_error)
         self._sig_playback_finished.connect(self._on_playback_finished)
@@ -157,6 +164,7 @@ class ReaderController(QObject):
 
         # Tray signals
         self.tray.open_settings_requested.connect(self._open_settings)
+        self.tray.welcome_requested.connect(self._show_welcome)
         self.tray.highlight_mode_selected.connect(self._set_highlight_mode)
         self.tray.follow_style_selected.connect(self._set_follow_style)
         self.tray.auto_scroll_toggled.connect(self._set_auto_scroll)
@@ -169,6 +177,13 @@ class ReaderController(QObject):
         self._ui_timer = QTimer(self)
         self._ui_timer.setInterval(16)
         self._ui_timer.timeout.connect(self._on_ui_tick)
+
+        # Leave enough time for the stop fade and a quick replay, then stop
+        # requesting silent audio blocks from the sound device.
+        self._release_audio = QTimer(self)
+        self._release_audio.setSingleShot(True)
+        self._release_audio.setInterval(1500)
+        self._release_audio.timeout.connect(self.player.release_idle_stream)
 
         # Apply every slider movement to playback, but persist only the final value.
         self._slider_save = QTimer(self)
@@ -186,7 +201,7 @@ class ReaderController(QObject):
         self.hooks = GlobalInputHook(
             on_pause_toggle=lambda: self._sig_pause_toggle.emit(),
             on_read_trigger=lambda: self._sig_read_trigger.emit(),
-            is_active_fn=lambda: self._ui_active,
+            is_active_fn=lambda: self._ui_active or self._pending_read is not None,
             read_trigger=self.settings.read_trigger,
             pause_trigger=self.settings.pause_trigger,
             read_swallow_mode=self.settings.read_swallow_mode,
@@ -212,24 +227,105 @@ class ReaderController(QObject):
             self.settings.follow_style,
         )
         self._preload_engine_async()
+        if not SETTINGS_PATH.is_file():
+            self._show_welcome()
+
+    def _show_welcome(self, *, background=False):
+        if self._welcome is None:
+            dlg = WelcomeDialog(self.settings, compact=background and bool(self._pending_read))
+            dlg.finished.connect(self._welcome_closed)
+            dlg.shortcuts_requested.connect(self._open_shortcuts)
+            dlg.sample_requested.connect(lambda: self.start_reading(_SAMPLE_TEXT, is_sample=True))
+            dlg.retry_requested.connect(self._preload_engine_async)
+            dlg.cancel_requested.connect(self._cancel_pending_read)
+            self._welcome = dlg
+            self._sync_welcome()
+            dlg.setAttribute(Qt.WA_ShowWithoutActivating, background)
+            dlg.show()
+        if not background:
+            self._welcome.raise_()
+            self._welcome.activateWindow()
+
+    def _sync_welcome(self):
+        if self._welcome is not None:
+            self._welcome.set_status(*self._engine_status, self._engine_progress, self._pending_read is not None)
+
+    def _welcome_closed(self):
+        self._welcome = None
+        self._pending_read = None
+        # A new install has no preferences yet. Never overwrite existing ones.
+        if not SETTINGS_PATH.is_file():
+            try:
+                save_settings(self.settings)
+            except OSError:
+                log.warning("Could not save first-run settings", exc_info=True)
+
+    def _open_shortcuts(self):
+        self._open_settings()
+        self._settings_dlg.show_shortcuts()
+
+    def _cancel_pending_read(self):
+        self._pending_read = None
+        if self._welcome and self._welcome.compact:
+            self._welcome.reject()
+        else:
+            self._sync_welcome()
+
+    def _engine_progress_changed(self, percent: int):
+        self._engine_progress = percent
+        self._sync_welcome()
 
     def _engine_status_changed(self, status: str, text: str) -> None:
+        if status != "loading" and self._loading_config is not None:
+            previous = self._loading_config
+            self._loading_config = None
+            current = self._engine_config()
+            if previous != current:
+                # A shortcut/voice choice can be saved while loading. Apply
+                # the newest voice without paying for another full preload.
+                voice_only = (status == "idle" and
+                              all(previous[k] == current[k] for k in current if k != "voice"))
+                self._preload_engine_async(voice_only=voice_only)
+                return
         self._engine_loading = status == "loading"
+        self._engine_status = (status, text)
+        if status == "error":
+            self._pending_read = None
+        self._sync_welcome()
         if self._settings_visible():
             self._settings_dlg.set_engine_loading(self._engine_loading)
         self.tray.set_status(status, text)
+        if status == "idle" and self._pending_read:
+            raw_text, is_sample = self._pending_read
+            self._pending_read = None
+            self.start_reading(raw_text, is_sample)
+        elif self._ui_active and self._active_session is None:
+            if status == "idle":
+                self._begin_synthesis()
+            elif status == "error":
+                self._on_synth_error(self._session_counter, text)
 
-    def _preload_engine_async(self) -> None:
+    def _engine_config(self):
+        s = self.settings
+        return dict(voice=s.voice, flow_gain=s.flow_gain, cpu_threads=s.cpu_threads, codec=s.codec)
+
+    def _preload_engine_async(self, *, voice_only=False) -> None:
+        if self._loading_config is not None:
+            return
+        config = self._loading_config = self._engine_config()
+        self._engine_progress = -1
+        self._engine_status_changed("loading", "Switching voice…" if voice_only else "Getting your voice ready…")
+
         def worker() -> None:
             try:
-                self._sig_engine_status.emit("loading", "Loading VelvetVoice…")
-                self.engine.load(
-                    voice=self.settings.voice,
-                    flow_gain=self.settings.flow_gain,
-                    cpu_threads=self.settings.cpu_threads,
-                    codec=self.settings.codec,
-                    on_status=lambda msg: self._sig_engine_status.emit("loading", msg),
-                )
+                if voice_only:
+                    self.engine.switch_voice(config["voice"])
+                else:
+                    self.engine.load(
+                        **config,
+                        on_status=lambda msg: self._sig_engine_status.emit("loading", msg),
+                        on_progress=self._sig_engine_progress.emit,
+                    )
                 self._sig_engine_status.emit("idle", self._ready_status_text())
             except Exception as exc:
                 log.exception("Engine preload failed: %s", exc)
@@ -247,13 +343,16 @@ class ReaderController(QObject):
 
     def _handle_read_trigger(self) -> None:
         log.info("Read trigger fired (ui_active=%s, capturing=%s).", self._ui_active, self._capturing)
+        if self._pending_read:
+            self._cancel_pending_read()
+            return
         if self._ui_active:
             self.stop_reading(play_earcon=True)
             return
         if self._capturing:
             return
-        if not self.engine.ready:
-            self.tray.set_status("loading", "Still warming up engine…")
+        if not self.engine.ready and not self._engine_loading:
+            self._show_welcome()
             return
         self._capturing = True
         self._pending_host_hwnd = get_foreground_root_hwnd()
@@ -281,9 +380,14 @@ class ReaderController(QObject):
     # ---------------- Reading lifecycle ----------------
 
     def start_reading(self, raw_text: str, is_sample: bool = False) -> None:
-        if not self.engine.ready:
-            self.tray.set_status("loading", "Still warming up engine…")
+        if self._engine_loading or not self.engine.ready:
+            if self._engine_loading:
+                self._pending_read = (raw_text, is_sample)
+            self._show_welcome(background=not is_sample)
+            self._sync_welcome()
             return
+        if self._welcome is not None:
+            self._welcome.accept()
         segments = segment_text(raw_text)
         if not segments:
             return
@@ -311,16 +415,13 @@ class ReaderController(QObject):
         self._fruitless_auto_scrolls = 0
         self._clear_hit_snapshot()
 
+        self._release_audio.stop()
         self.player.start_session(segments, sid, start_cue=self.earcons.start_pcm if self.earcons.enabled else None)
 
         # Always show floating compact blob
         self.blob.set_expanded(False, instant=True)
         self.blob.clamp_to_screen(tuple(self.settings.blob_pos) if self.settings.blob_pos else None)
         self.blob.popup(self.earcons.pop_times)
-
-        # Populate popup overlay state regardless (makes live switching instant)
-        self.popup_overlay.set_segments(segments)
-        self.popup_overlay.set_status("preparing")
 
         self._host_hwnd = 0 if is_sample else self._pending_host_hwnd
         self._selection_hint = None if is_sample else self._pending_cursor
@@ -339,6 +440,8 @@ class ReaderController(QObject):
             self._relocate_timer.start(60)
         else:
             self.inplace_overlay.hide()
+            self.popup_overlay.set_segments(segments)
+            self.popup_overlay.set_status("preparing")
             self.popup_overlay.place_near_blob(self.blob, self.settings.reader_rect)
             self.popup_overlay.show()
 
@@ -346,16 +449,40 @@ class ReaderController(QObject):
         self._ui_timer.start()
         self.tray.set_status("preparing", "Preparing speech…")
 
+        self._begin_synthesis()
+
+    def _begin_synthesis(self):
         session = SynthesisSession(
             engine=self.engine,
-            session_id=sid,
-            segments=segments,
+            session_id=self._session_counter,
+            segments=self._active_segments,
             on_segment_ready=self._on_segment_ready,
             smooth_speech=self.settings.soften_sibilance,
             on_error=lambda s_id, msg: self._sig_synth_error.emit(s_id, msg),
         )
         self._active_session = session
+        snap = self.player.get_timeline()
+        if snap["active_seg"] > 0 and snap["state"] != "finished":
+            session.prioritize(snap["active_seg"])
         session.start()
+
+    def _replace_reading_voice(self):
+        # Saving a voice invalidates every cached clip, including replay and
+        # speed-adjusted audio. An old worker may still be aligning its last
+        # sentence, so give the replacement independent word timings.
+        snap = self.player.get_timeline()
+        if self._active_session is not None:
+            self._active_session.cancel()
+            self._active_session = None
+        self._session_counter += 1
+        self._active_segments = [
+            replace(s, words=[replace(w) for w in s.words],
+                    estimated_duration_s=s.duration_s, actual_duration_s=None)
+            for s in self._active_segments
+        ]
+        self.player.stop()
+        self.player.start_session(self._active_segments, self._session_counter, resume_from=snap)
+        self._pending_cursor = self._selection_hint
 
     def stop_reading(self, play_earcon: bool = False) -> None:
         if play_earcon and self._ui_active:
@@ -365,6 +492,7 @@ class ReaderController(QObject):
             self._active_session = None
         self._relocate_timer.stop()
         self.player.stop()
+        self._release_audio.start()
         self._ui_active = False
         self._ui_timer.stop()
         self._active_segments = []
@@ -374,6 +502,7 @@ class ReaderController(QObject):
         self.inplace_overlay.clear_rects()
         self.inplace_overlay.hide()
         self.popup_overlay.hide()
+        self.popup_overlay.set_segments([])
         if self.engine.ready:
             self.tray.set_status("idle", self._ready_status_text())
 
@@ -659,7 +788,6 @@ class ReaderController(QObject):
         self._retry_empty = self._fruitless_auto_scrolls = 0
         self._last_auto_scroll_ts = self._manual_scroll_until = 0.0
         self._auto_reference = None
-        self.popup_overlay.set_segments(self._active_segments)
         self._sync_active_overlay_visibility()
 
     def _seek_to_fraction(self, fraction: float) -> None:
@@ -698,6 +826,7 @@ class ReaderController(QObject):
             self.inplace_overlay.hide()
             self._reset_mapping()
             if not self.popup_overlay.isVisible():
+                self.popup_overlay.set_segments(self._active_segments)
                 self.popup_overlay.place_near_blob(self.blob, self.settings.reader_rect)
                 self.popup_overlay.show()
 
@@ -805,6 +934,8 @@ class ReaderController(QObject):
     # ---------------- Settings studio ----------------
 
     def _open_settings(self) -> None:
+        if self._welcome is not None:
+            self._welcome.accept()
         if self._settings_dlg is not None and self._settings_dlg.isVisible():
             self._settings_dlg.raise_()
             self._settings_dlg.activateWindow()
@@ -832,11 +963,15 @@ class ReaderController(QObject):
         voice_changed = updated.voice != self.settings.voice
         self.settings = updated
         save_settings(self.settings)
+        if self._ui_active and (voice_changed or engine_reload_needed):
+            self._replace_reading_voice()
 
         self.earcons.enabled = updated.earcons_enabled
         self.player.set_volume(updated.volume)
         self.player.set_speed(updated.speed)
         self.popup_overlay.set_font_size(updated.reader_font_size)
+        self.inplace_overlay.set_appearance(updated)
+        self.popup_overlay.set_appearance(updated)
         self.hooks.update_triggers(updated.read_trigger, updated.pause_trigger, updated.read_swallow_mode)
         self.blob.set_trigger_labels(
             format_trigger_label(updated.read_trigger, short=True),
@@ -854,21 +989,8 @@ class ReaderController(QObject):
         )
         self._sync_active_overlay_visibility()
 
-        if engine_reload_needed:
-            self._preload_engine_async()
-        elif voice_changed and self.engine.ready:
-            def switch_worker() -> None:
-                try:
-                    self._sig_engine_status.emit("loading", "Switching voice…")
-                    resolved = self.engine.switch_voice(updated.voice)
-                    self.settings.voice = resolved
-                    save_settings(self.settings)
-                    self._sig_engine_status.emit("idle", self._ready_status_text())
-                except Exception as exc:
-                    log.exception("Voice switch failed: %s", exc)
-                    self._sig_engine_status.emit("error", f"Voice error: {exc}")
-
-            threading.Thread(target=switch_worker, name="VelviVoiceSwitch", daemon=True).start()
+        if engine_reload_needed or voice_changed:
+            self._preload_engine_async(voice_only=not engine_reload_needed and self.engine.ready)
         elif self.engine.ready and not self._ui_active:
             self.tray.set_status("idle", self._ready_status_text())
 
@@ -1006,6 +1128,7 @@ class ReaderController(QObject):
             self._slider_retries = 0
             self._save_sliders()
         self._ui_timer.stop()
+        self._release_audio.stop()
         self._relocate_timer.stop()
         if self._active_session is not None:
             self._active_session.cancel()

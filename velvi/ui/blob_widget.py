@@ -139,7 +139,7 @@ class BlobWidget(QWidget):
 
     # Hand-shaped contour in local pixels. Each outer corner has an audio
     # band assigned to it. The broad valleys keep a solid, uneven core.
-    _EYE_REACH = 6.5
+    _EYE_REACH = 14.5
     _EYE_CONTOUR = (
         (-12, -11, 1), (-3.1, -7.2, None),
         (1.7, -12.6, 3), (4.4, -6.1, None),
@@ -387,7 +387,8 @@ class BlobWidget(QWidget):
         gaze = QPointF()
         if self._state not in BUSY:
             delta = cursor_global - blob_global
-            gaze = delta * (self._EYE_REACH / max(180.0, math.hypot(delta.x(), delta.y())))
+            # Look around a shallow dome, easing into the rim without a hard stop.
+            gaze = delta * (self._EYE_REACH / math.hypot(165.0, delta.x(), delta.y()))
         self._eye_offset += (gaze - self._eye_offset) * (1 - math.exp(-14.0 * dt))
         if self._eye_offset.manhattanLength() < 0.01:
             self._eye_offset = QPointF()
@@ -989,14 +990,25 @@ class BlobWidget(QWidget):
             p.drawEllipse(head, radius, radius)
             p.restore()
 
+    def _gaze_offset(self) -> QPointF:
+        return self._eye_offset * (1 - _smooth(self._exit_t, 0, .28))
+
     def _eye_path(self) -> QPainterPath:
-        """Round an asymmetric silhouette while independently moving its tips."""
+        """Project the pupil and the speaking silhouette onto the same shallow curve."""
         energy = self._voice_energy
         rest_radius = 7.5
+        # Foreshorten only along the gaze. The perpendicular diameter stays
+        # full size and the projection becomes identity at the center.
+        gaze = self._gaze_offset() / self._EYE_REACH
+        x, y = gaze.x(), gaze.y()
+        tilt = 0.15
+        project = QTransform(1 - tilt * x * x, -tilt * x * y,
+                             -tilt * x * y, 1 - tilt * y * y, 0, 0)
+        core = QPainterPath()
+        core.addEllipse(QPointF(), rest_radius, rest_radius)
+        core = project.map(core)
         if energy == 0:
-            resting = QPainterPath()
-            resting.addEllipse(QPointF(), rest_radius, rest_radius)
-            return resting
+            return core
 
         # Open the silhouette on soft voices, leaving a wide range of motion
         # for the tips on loud vowels. No independent idle or loading wobble.
@@ -1009,11 +1021,12 @@ class BlobWidget(QWidget):
                 radius = length * (0.98 + energy * 0.21)
             else:
                 level = max(0.0, min(1.0, self._vis_bands[band]))
-                reach = max(0.0, QPointF.dotProduct(self._eye_offset, direction) / self._EYE_REACH)
-                radius = length * 0.78 + 1.6 + energy * 3.1 + 6.8 * level + 3.0 * reach ** 5
-            # Withdraw the tips beneath the circular core at low volume.
-            limit = 20.0 - 2.0 * max(0.0, QPointF.dotProduct(self._eye_offset, direction) / self._EYE_REACH)
-            points.append(direction * (6.2 + opening * (min(limit, radius) - 6.2)))
+                radius = length * 0.78 + 1.6 + energy * 3.1 + 6.8 * level
+            radius = 6.2 + opening * (min(20.0, radius) - 6.2)
+            # The long tips wrap away faster than the core. Anchor the bend
+            # at the pupil's edge so quiet syllables emerge without a seam.
+            bend = 0.0085 * (radius ** 2 - rest_radius ** 2)
+            points.append(project.map(direction * radius) - gaze * bend)
 
         # Fillet the peaks and valleys with tangent quadratic arcs. Leave
         # straight shoulders on the long spikes so the tips stay expressive.
@@ -1034,7 +1047,7 @@ class BlobWidget(QWidget):
         path.closeSubpath()
         # Both contours wind clockwise. Keep the curves intact at low levels.
         path.setFillRule(Qt.WindingFill)
-        path.addEllipse(QPointF(), rest_radius, rest_radius)
+        path.addPath(core)
         return path
 
     def _paint_blob(self, p: QPainter) -> None:
@@ -1047,7 +1060,7 @@ class BlobWidget(QWidget):
         p.setBrush(self.FACE.lighter(round(100 + 7 * self._face_hover)))
         p.drawEllipse(QPointF(), self.BLOB_R, self.BLOB_R)
         blink = _smooth(self._exit_t, .08, .37)
-        p.translate(self._eye_offset * (1 - _smooth(self._exit_t, 0, .28)))
+        p.translate(self._gaze_offset())
         ink = self.VISUALIZER.darker(round(100 + 29 * self._voice_energy))
         if blink and not self._voice_energy:
             # Bend the closed eyelid into a tiny happy arc as the face lifts.

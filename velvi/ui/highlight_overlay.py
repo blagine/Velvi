@@ -6,9 +6,10 @@ import ctypes
 import sys
 
 from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QWidget
 
+from ..config import ReaderSettings
 from .word_tint import paint_word_tint
 
 if sys.platform == "win32":
@@ -83,6 +84,7 @@ class InPlaceHighlightOverlay(QWidget):
         self._word_rects: dict[tuple[int, int], QRectF] = {}
         self._seg_rects: dict[int, list[QRectF]] = {}
         self._mode: str = "word"
+        self._appearance = ReaderSettings()
         self._active_seg: int = -1
         self._active_word: int = -1
         self._hovered_key: tuple[int, int] | None = None
@@ -90,6 +92,10 @@ class InPlaceHighlightOverlay(QWidget):
         # Smoothly animated active word rect (in overlay-local coordinates)
         self._anim_rect: QRectF | None = None
         self._target_rect: QRectF | None = None
+
+    def set_appearance(self, settings: ReaderSettings):
+        self._appearance = settings
+        self.update()
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -196,20 +202,16 @@ class InPlaceHighlightOverlay(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-        # 1. Sentence highlight bars (when mode == 'sentence')
+        art = self._appearance
         if self._mode == "sentence":
-            bars = self._seg_rects.get(self._active_seg)
-            if bars:
-                for br in bars:
-                    loc = self._to_local(br).adjusted(-4.0, -2.5, 4.0, 2.5)
-                    p.setPen(QPen(QColor(82, 184, 255, 165), 1.2))
-                    p.setBrush(QColor(28, 148, 255, 58))
-                    p.drawRoundedRect(loc, 5.5, 5.5)
+            for br in self._seg_rects.get(self._active_seg, ()):
+                paint_word_tint(p, self._to_local(br), style=art.highlight_style, color=art.highlight_color)
 
         active = (self._active_seg, self._active_word) if self._mode == "word" else None
         if self._hovered_key != active and self._hovered_key in self._word_rects:
-            paint_word_tint(p, self._to_local(self._word_rects[self._hovered_key]), hover=True)
+            paint_word_tint(p, self._to_local(self._word_rects[self._hovered_key]), hover=True,
+                            style=art.hover_style, color=art.hover_color)
         if active is not None and self._anim_rect is not None:
-            paint_word_tint(p, self._anim_rect)
+            paint_word_tint(p, self._anim_rect, style=art.highlight_style, color=art.highlight_color)
 
         p.end()

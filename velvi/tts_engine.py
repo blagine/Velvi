@@ -283,9 +283,9 @@ class VelvetEngine:
         self.ready: bool = False
         self.aligner: WordAligner | None = None
 
-    def _ensure_models(self, on_status: Callable[[str], None] | None = None) -> tuple[Path, Path]:
+    def _ensure_models(self, on_status=None, on_progress=None) -> tuple[Path, Path]:
         models_dir, bundle_path, norm_path = resolve_model_paths()
-        self._download_missing(models_dir, READER_MODELS, on_status)
+        self._download_missing(models_dir, READER_MODELS, on_status, on_progress)
         return bundle_path, norm_path
 
     @staticmethod
@@ -325,9 +325,11 @@ class VelvetEngine:
         cpu_threads: int = CPU_THREADS,
         codec: str = CODEC,
         on_status: Callable[[str], None] | None = None,
+        on_progress: Callable[[int], None] | None = None,
     ) -> None:
         with self._lock:
             t_start = time.perf_counter()
+            self.ready = False
             self.flow_gain = float(flow_gain)
             self.cpu_threads = int(cpu_threads)
             self.codec = codec if codec in ("48k", "24k") else CODEC
@@ -342,10 +344,12 @@ class VelvetEngine:
 
             if on_status:
                 on_status("Checking models...")
-            bundle_path, norm_path = self._ensure_models(on_status=on_status)
+            bundle_path, norm_path = self._ensure_models(on_status, on_progress)
+            if on_progress:
+                on_progress(-1)
 
             if on_status:
-                on_status("Initializing runtime...")
+                on_status("Starting the speech engine…")
             _bootstrap_llama_cuda_runtime()
 
             import llama_cpp as lc
@@ -356,7 +360,7 @@ class VelvetEngine:
             n_gpu_layers = -1 if gpu_ok else 0
 
             if on_status:
-                on_status(f"Loading normalizer ({'GPU' if gpu_ok else 'CPU'})...")
+                on_status("Preparing text for speech…")
             try:
                 self.normalizer = SpeechTextNormalizer(
                     norm_path,
@@ -378,7 +382,8 @@ class VelvetEngine:
 
             voice_src, truncate = self._resolve_voice(voice)
             if on_status:
-                on_status(f"Loading VelvetTTS (CPU {self.cpu_threads}t, {self.codec})...")
+                on_status("Loading your voice…")
+            self.tts = None  # Release the previous model before allocating its replacement.
             self.tts = VelvetTTS(
                 bundle=bundle_path,
                 device="cpu",
@@ -387,18 +392,22 @@ class VelvetEngine:
                 cpu_threads=self.cpu_threads,
                 codec=self.codec,
                 flow_gain=self.flow_gain,
+                voice="alba" if truncate else voice_src,
             )
-            self.tts.use_voice(voice_src, truncate=truncate)
+            if truncate:
+                self.tts.use_voice(voice_src, truncate=True)
             self.voice_source = voice_src
 
             if getattr(self.tts, "_bundle_data", None) and "voices" in self.tts._bundle_data:
                 self.presets = sorted(self.tts._bundle_data["voices"].keys())
 
             if on_status:
-                on_status("Warming up...")
+                on_status("Warming up your voice…")
             _ = self.normalizer.normalize("Hi.")
             _ = self.tts.generate(["Hi."])
             if self.aligner is None:
+                if on_status:
+                    on_status("Preparing word highlighting…")
                 self.aligner = WordAligner.from_cache()
                 log.info("Word timing: %s", "local Wav2Vec2" if self.aligner else "estimated")
             self.ready = True

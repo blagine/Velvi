@@ -157,7 +157,7 @@ sealed class Setup : Form
         stats.ForeColor = Color.FromArgb(175, 199, 235);
         note.SetBounds(28, 227, 450, 80);
         note.ForeColor = Color.FromArgb(160, 174, 199);
-        note.Text = "Stay online during setup. Velvi will open in the system tray and add a shortcut to your desktop.";
+        note.Text = "Stay online during setup. Velvi will open automatically and add a desktop shortcut.";
         action.SetBounds(346, 264, 130, 36);
         action.BackColor = Color.FromArgb(75, 101, 204);
         action.FlatStyle = FlatStyle.Flat;
@@ -262,7 +262,7 @@ sealed class Setup : Form
         title.Text = failure == null ? "Velvi is installed" : "Setup paused";
         detail.Text = failure == null ? "Your reader is ready" :
             (failure.Message.Length <= 46 ? failure.Message : "Setup could not complete this step.");
-        note.Text = failure == null ? "Right-click the blue tray icon to open Settings." :
+        note.Text = failure == null ? "Right-click the blue tray icon and choose Getting started to hear a sample." :
             "Close Velvi, check your connection and run setup again.";
         note.Height = action.Top - note.Top;
         action.Text = "Close";

@@ -1,7 +1,7 @@
 """Settings interactions without sound devices, real files, or global hooks."""
 
 import pytest
-from PySide6.QtCore import QPointF, QSize, Qt
+from PySide6.QtCore import QEvent, QPointF, QSize, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QScrollArea
 
@@ -19,6 +19,8 @@ def dialog(monkeypatch):
     app.processEvents()
     yield dlg
     dlg.close()
+    dlg.deleteLater()
+    app.sendPostedEvents(None, QEvent.DeferredDelete)
     app.processEvents()
 
 
@@ -154,6 +156,62 @@ def test_voice_filter_selection_and_save(dialog):
     assert saved[0][0].voice == "alba" and not saved[0][1]
 
 
+def test_independent_highlight_styles_and_colors(dialog, tmp_path):
+    from velvi.config import save_settings, load_settings
+
+    dialog._nav.button(3).click()
+    spoken, hover = dialog._spoken_art, dialog._hover_art
+    assert len(spoken.styles.buttons()) == len(hover.styles.buttons()) == 5
+    spoken.styles.button(1).click()
+    hover.styles.button(2).click()
+    spoken.swatches[3].click()
+    hover.set_color("#f96abc")
+    assert dialog._save.isEnabled()
+    saved = []
+    dialog.settings_saved.connect(lambda state, reload: saved.append((state, reload)))
+    dialog._save.click()
+    assert not saved[0][1]
+    path = tmp_path / "settings.json"
+    save_settings(saved[0][0], path)
+    result = load_settings(path)
+    assert (result.highlight_style, result.hover_style) == ("classic", "brush")
+    assert (result.highlight_color, result.hover_color) == ("#a4dc48", "#f96abc")
+
+
+def test_old_spark_choices_migrate_to_second_style():
+    from velvi.config import HIGHLIGHT_STYLES
+
+    settings = ReaderSettings(highlight_style="spark", hover_style="spark", hover_color="#abcdef").sanitize()
+    assert HIGHLIGHT_STYLES == ("soft", "classic", "brush", "orbit", "wave")
+    assert settings.highlight_style == settings.hover_style == "classic"
+    assert settings.hover_color == "#abcdef"
+
+
+def test_color_picker_and_reset(dialog):
+    from PySide6.QtCore import QPoint
+    from velvi.ui.highlight_controls import ColorPicker
+
+    editor = dialog._spoken_art
+    picker = ColorPicker(editor, editor.color)
+    picker.setAttribute(Qt.WA_DontShowOnScreen)
+    picker.show()
+    QTest.mouseClick(picker.wheel, Qt.LeftButton, pos=QPoint(200, 104))
+    assert picker.hex.text() == "#FF0000"
+    picker.value.setValue(128)
+    assert picker.hex.text() == "#800000"
+    picker.hex.selectAll()
+    QTest.keyClicks(picker.hex, "#ac")
+    assert not picker.apply.isEnabled()
+    QTest.keyClicks(picker.hex, "75bd")
+    assert picker.apply.isEnabled() and picker.wheel.color.name() == "#ac75bd"
+    picker.reject()
+    assert not dialog._save.isEnabled()
+    editor.styles.button(2).click()
+    editor.set_color("#ac75bd")
+    editor.reset()
+    assert not dialog._save.isEnabled()
+
+
 def test_shortcut_conflict_and_cancel(dialog):
     class Hooks:
         def start_capture(self, cb):
@@ -233,7 +291,7 @@ def test_create_and_pages_fit_small_window(dialog):
         if i == 1:
             assert d._mic_btn.visibleRegion().boundingRect().height() == d._mic_btn.height()
     d._back_btn.click()
-    for i in range(4):
+    for i in range(d._tabs.count()):
         d._nav.button(i).click()
         QApplication.processEvents()
         assert d._tabs.currentIndex() == i

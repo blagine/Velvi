@@ -354,6 +354,39 @@ def test_eye_follows_cursor_and_deforms_with_speech(blob):
             assert math.hypot(*point.toTuple()) < blob.BLOB_R - 1
 
 
+def test_gaze_eases_out_and_foreshortens_only_along_cursor_direction(blob):
+    center = QPointF(blob.BLOB_CX, blob.BLOB_CY) + blob.pos()
+    distances = []
+    for x in (0, 180, 360, 540):
+        blob.tick(1, center + QPointF(x, 0))
+        distances.append(blob._eye_offset.x())
+    a, b, c, d = distances
+    assert b - a > c - b > d - c > 0
+    assert 13 < d < blob._EYE_REACH
+    edge = blob._eye_path().boundingRect()
+    assert 12 < edge.width() < 14
+    assert edge.height() == pytest.approx(15)
+    blob.tick(1, center + QPointF(0, -540))
+    vertical = blob._eye_path().boundingRect()
+    assert vertical.height() == pytest.approx(edge.width())
+    assert vertical.width() == pytest.approx(edge.height())
+
+
+def test_loud_tips_can_cross_the_face_but_leave_the_ring_clear(blob):
+    blob._voice_energy = 1
+    blob._vis_bands = [1] * 5
+    farthest = 0
+    for i in range(32):
+        angle = i * math.tau / 32
+        blob._eye_offset = QPointF(math.cos(angle), math.sin(angle)) * blob._EYE_REACH
+        path = blob._eye_path()
+        assert path.contains(QPointF())
+        for j in range(100):
+            point = path.pointAtPercent(j / 100) + blob._eye_offset
+            farthest = max(farthest, math.hypot(*point.toTuple()))
+    assert blob.BLOB_R < farthest < blob.RING_R - 4
+
+
 def test_eye_is_circular_in_silence_and_responds_on_first_frame(blob):
     cursor = QPointF(blob.BLOB_CX, blob.BLOB_CY)
     circle = blob._eye_path()
