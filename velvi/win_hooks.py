@@ -26,7 +26,7 @@ WM_QUIT = 0x0012
 
 VK_ESCAPE = 0x1B
 ERROR_ALREADY_EXISTS = 183
-LLKHF_INJECTED = 0x10
+VELVI_INJECTED_TAG = 0x56454C56
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
@@ -224,7 +224,7 @@ class GlobalInputHook:
             try:
                 info = ctypes.cast(l_param, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
                 vk = int(info.vkCode)
-                if not (info.flags & LLKHF_INJECTED):
+                if info.dwExtraInfo != VELVI_INJECTED_TAG:
                     if w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
                         if vk not in self._held_keys:
                             self._held_keys.add(vk)

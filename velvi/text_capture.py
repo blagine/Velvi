@@ -186,16 +186,16 @@ def _send_ctrl_c() -> None:
     inputs = (INPUT * 4)()
     # Ctrl down
     inputs[0].type = INPUT_KEYBOARD
-    inputs[0].ki = KEYBDINPUT(wVk=VK_CONTROL, wScan=0, dwFlags=0, time=0, dwExtraInfo=0)
+    inputs[0].ki = KEYBDINPUT(wVk=VK_CONTROL, wScan=0, dwFlags=0, time=0, dwExtraInfo=0x56454C56)
     # C down
     inputs[1].type = INPUT_KEYBOARD
-    inputs[1].ki = KEYBDINPUT(wVk=VK_C, wScan=0, dwFlags=0, time=0, dwExtraInfo=0)
+    inputs[1].ki = KEYBDINPUT(wVk=VK_C, wScan=0, dwFlags=0, time=0, dwExtraInfo=0x56454C56)
     # C up
     inputs[2].type = INPUT_KEYBOARD
-    inputs[2].ki = KEYBDINPUT(wVk=VK_C, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
+    inputs[2].ki = KEYBDINPUT(wVk=VK_C, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0x56454C56)
     # Ctrl up
     inputs[3].type = INPUT_KEYBOARD
-    inputs[3].ki = KEYBDINPUT(wVk=VK_CONTROL, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
+    inputs[3].ki = KEYBDINPUT(wVk=VK_CONTROL, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0x56454C56)
     user32.SendInput(4, inputs, ctypes.sizeof(INPUT))
 
 
@@ -238,11 +238,11 @@ def capture_selected_text() -> str:
     """Capture currently selected text from any Windows app. Never returns stale clipboard data."""
     text = _capture_via_uia()
     if text:
-        log.debug("Captured %d chars via UIA.", len(text))
+        log.info("Captured %d chars via UIA.", len(text))
         return text
     text = _capture_via_clipboard()
     if text:
-        log.debug("Captured %d chars via clipboard fallback.", len(text))
+        log.info("Captured %d chars via clipboard fallback.", len(text))
     else:
-        log.debug("No selected text captured.")
+        log.info("No selected text captured.")
     return text

@@ -165,11 +165,13 @@ class ReaderController(QObject):
     # ---------------- Hook handlers ----------------
 
     def _handle_pause_toggle(self) -> None:
+        log.info("Pause trigger fired (ui_active=%s).", self._ui_active)
         if not self._ui_active:
             return
         self._toggle_pause()
 
     def _handle_read_trigger(self) -> None:
+        log.info("Read trigger fired (ui_active=%s, capturing=%s).", self._ui_active, self._capturing)
         if self._ui_active:
             self.stop_reading(play_earcon=True)
             return
