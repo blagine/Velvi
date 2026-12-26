@@ -15,7 +15,7 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Velvi Setup")]
 [assembly: AssemblyProduct("Velvi")]
-[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyVersion("1.4.0.0")]
 
 sealed class Meter : Control
 {
@@ -64,7 +64,7 @@ sealed class Meter : Control
 
 sealed class Setup : Form
 {
-    const string VersionName = "1.3.0";
+    const string VersionName = "1.4.0";
     const string Key = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\Velvi";
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     const string UvUrl = "https://github.com/astral-sh/uv/releases/download/0.11.32/uv-x86_64-pc-windows-msvc.zip";

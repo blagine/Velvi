@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "velvi"
-version = "1.3.0"
+version = "1.4.0"
 description = "Open-source local Windows TTS reader & Speechify alternative powered by VelvetVoice (48 kHz LavaSR) with zero-window in-place word highlighting, an animated eye-tracking blob, click-to-seek, custom voice cloning, and MB4/MB5 controls."
 readme = "README.md"
 requires-python = ">=3.10"
