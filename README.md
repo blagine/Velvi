@@ -3,7 +3,7 @@
 <h1>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/velvi-dark.png">
-    <img src="assets/velvi-light.png" width="132" alt="Velvi">
+    <img src="assets/velvi-light.png" width="164" alt="Velvi">
   </picture>
 </h1>
 
@@ -11,26 +11,27 @@
 
 Velvi is an open-source reader for Windows. It speaks locally and highlights each word right on the page.
 
-<a href="https://github.com/blagine/Velvi/releases/download/v1.3.0/VelviSetup.exe"><img src="assets/download-windows.svg" width="420" alt="Download Velvi v1.3.0 for Windows x64"></a>
+<a href="https://github.com/blagine/Velvi/releases/download/v1.4.0/VelviSetup.exe"><img src="assets/download-windows.svg" width="420" alt="Download Velvi v1.4.0 for Windows x64"></a>
 
 Windows 10 &amp; 11 · 48 kHz speech · Offline reading after setup
 
-[Get started](#get-started) &nbsp; · &nbsp; [Player controls](#player-controls) &nbsp; · &nbsp; [Settings tour](#settings-tour) &nbsp; · &nbsp; [Release notes](https://github.com/blagine/Velvi/releases/tag/v1.3.0)
+[Get started](#get-started) &nbsp; · &nbsp; [Player controls](#player-controls) &nbsp; · &nbsp; [Settings tour](#settings-tour) &nbsp; · &nbsp; [Release notes](https://github.com/blagine/Velvi/releases/tag/v1.4.0)
 
 <img src="assets/velvi.gif" width="100%" alt="Velvi reads two sentences from its release notes. The ring unfolds into a seek bar. Highlighting pauses during a scroll and resumes on the current word.">
 
-[**Hear Anna read this passage**](https://github.com/blagine/Velvi/raw/refs/heads/main/assets/velvi-demo.mp4) · 9-second MP4 &nbsp; | &nbsp; [Still image](assets/reading.png)
+[**Hear Alba read these release notes**](https://github.com/blagine/Velvi/releases/download/v1.4.0/velvi-demo.mp4) · 6-second MP4 &nbsp; | &nbsp; [Still image](assets/reading.png)
 
 </div>
 
 ## Get started
 
-1. **Run [VelviSetup.exe](https://github.com/blagine/Velvi/releases/download/v1.3.0/VelviSetup.exe).** Quit any older copy from the system tray first. Stay online during setup and allow about 5 GB of free space. The installer is unsigned, so Windows may show a publisher warning. [Verify the SHA-256 checksum](https://github.com/blagine/Velvi/releases/download/v1.3.0/VelviSetup.exe.sha256).
-2. **Find the blue eye in the Windows system tray.** Once Velvi is ready, right-click it and choose **Test Read Sample** to check your audio.
+1. **Run [VelviSetup.exe](https://github.com/blagine/Velvi/releases/download/v1.4.0/VelviSetup.exe).** Quit any older copy from the system tray first. Stay online during setup and allow about 5 GB of free space. The installer is unsigned, so Windows may show a publisher warning. [Verify the SHA-256 checksum](https://github.com/blagine/Velvi/releases/download/v1.4.0/VelviSetup.exe.sha256).
+2. **Choose Hear a sample** when Velvi opens. If your mouse has no side buttons, choose **Change shortcuts** to set up keyboard controls.
 3. **Select a paragraph** in a browser, editor, or document. Press <kbd>MB5</kbd> (the forward side button) to start. Press <kbd>MB4</kbd> (back) to pause or resume. Press <kbd>MB5</kbd> again to stop.
 
-> [!TIP]
-> **No mouse side buttons?** Double-click the tray icon, open **Shortcuts**, and choose **Record** beside each action. Press the key you want, then select **Save changes**.
+If Velvi is still starting, it queues your selection. Press **MB5** again to cancel. Right-click the blue eye in the system tray and choose **Getting started** to reopen the guide.
+
+<p align="center"><img src="assets/getting-started.png" width="400" alt="First launch with shortcut hints and a button to hear a sample"></p>
 
 <details>
 <summary><b>What does the installer download?</b></summary>
@@ -45,12 +46,12 @@ Setup verifies downloaded models and tests speech before creating desktop and St
 
 ## Player controls
 
-Click the blue circle to open the player. The progress ring unfolds into a timeline and keeps your place. The eye follows your pointer and pulses as Velvi speaks. Drag the circle to move it out of the way.
+Click the blue circle to open the player. The progress ring unfolds into a timeline and keeps your place. The eye follows your pointer and pulses as Velvi speaks. The timer shows elapsed and total time. Hover over a control for a hint, or drag the circle to move it out of the way.
 
 | Control | What you can do |
 | --- | --- |
 | **Timeline** | Drag to seek, or click a word on the page to jump straight to it. |
-| **Play / pause** | Stop for a moment and resume from the same word. |
+| **Play / pause** | Pause with a short fade and resume from the same word. |
 | **Highlight** | Cycle through **Word**, **Sentence**, and **Off**. |
 | **Auto-scroll** | Let the page follow the voice or scroll at your own pace. |
 | **Volume** | Click to mute or unmute. Hover to reveal the slider. |
@@ -59,34 +60,43 @@ Click the blue circle to open the player. The progress ring unfolds into a timel
 
 ### Keep your place while scrolling
 
-Velvi asks the source app to clear the original selection, then uses Windows OCR to find the words on screen. A soft blue tint follows the spoken word. Hover over another word to preview where a click will take you.
+Velvi asks the source app to clear the original selection, then uses Windows OCR to find the words on screen. By default, a soft blue tint follows the spoken word. Hover over another word to preview where a click will take you.
 
 While you scroll, the audio continues. Velvi hides the highlight and suspends word clicks until it can locate the passage again. English timing uses the generated audio and accounts for output latency. When alignment is uncertain, Velvi estimates the timing.
 
 **Reading a tricky layout?** Choose **Settings → Playback → Show highlights → Popup reader**. You can resize the text, scroll ahead, and use **Back to current** to return to the spoken word.
+
+### Make highlights your own
+
+In **Settings → Highlights**, choose **Soft**, **Classic**, **Brush**, **Orbit**, or **Wave** separately for speech and cursor hover. Pick one of ten colors, use the color wheel, or enter a hex code. Move the pointer across the sample to see both styles together before saving.
+
+<p align="center"><img src="assets/highlights.png" width="780" alt="A blue Brush marks the spoken word while a purple Orbit surrounds the hovered word"></p>
 
 ## Settings tour
 
 Double-click the tray icon or click the gear on the player. [View a still of the voice library and player](assets/preview.png).
 
 <p align="center">
-  <img src="assets/settings.gif" width="780" alt="The Settings window showing the voice library, file import, microphone recording, prompt-based voice generation, Shortcuts, Playback, and Engine">
+  <img src="assets/settings.gif" width="780" alt="The Settings window showing the voice library, file import, microphone recording, prompt-based voice generation, Shortcuts, Playback, Highlights, and Engine">
 </p>
 
 | Page | What you can change |
 | --- | --- |
-| **Voices** | Search and preview built-in and custom voices. Select a voice and save it as your reader. |
+| **Voices** | Preview a voice and save it to switch at the current word. If you paused, Velvi waits for you to resume. |
 | **Shortcuts** | Bind a key or mouse button, resolve conflicts, and choose when other apps receive the read shortcut. Toggle start and stop sounds. |
-| **Playback** | Adjust speed, volume, highlights, auto-scroll, and launch at sign-in. Reset the player and reader positions. |
+| **Playback** | Set speed, volume, auto-scroll, and whether to hide the player when reading ends. **Smooth speech** groups related sentences and softens hiss. |
+| **Highlights** | Choose separate colors and styles for speech and hover in the page and popup readers. |
 | **Engine** | Choose 48 kHz with LavaSR or 24 kHz for lower CPU use. Adjust CPU threads and flow gain, reload the engine, or open local files. |
 
-### Add a voice
+### Clone a voice
 
-In **Voices → Add voice**, choose one of three ways to create a voice on your PC.
+Open **Voices → Clone voice**. A short recording of someone speaking is enough. Use only recordings you have permission to use.
 
-- **Import file** — Drop in a WAV, FLAC, or OGG file with at least three seconds of clear speech from one person.
-- **Record** — Speak naturally for four to ten seconds in a quiet room. Use recordings you have permission to use.
+- **Audio clip** — Drop in a WAV, FLAC, or OGG file with at least three seconds of clear speech from one person.
+- **Microphone** — Speak naturally for four to ten seconds in a quiet room.
 - **Generate** — Describe a voice, such as *a warm narrator with a hint of mischief*. Adjust emotion, gender, speed, and pitch. First use downloads about **640 MB** of additional models, with progress shown in Settings.
+
+Velvi ships with built-in voices. Your recordings and custom voices stay on your computer.
 
 ## Help and local files
 
@@ -118,3 +128,5 @@ Velvi starts at sign-in by default. Uncheck **Start with Windows** in the tray m
 [Set up the source and run tests](CONTRIBUTING.md) · [Report an issue](https://github.com/blagine/Velvi/issues) · [MIT License](LICENSE)
 
 Velvi uses [VelvetVoice](https://github.com/ysharma3501/VelvetVoice) by Yatharth Sharma (Apache-2.0 / CC BY 4.0) for speech synthesis and Wav2Vec2 for English word timing.
+
+The start and stop sounds adapt *Bubble Pop 08* by Universfield.

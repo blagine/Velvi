@@ -30,6 +30,8 @@ Thanks for helping make **Velvi** better!
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
+The optional GPU integration test uses a local WAV file specified by `VELVI_TEST_VOICE`. Keep personal recordings, voice libraries and settings out of commits and release media. Use a built-in voice for demos.
+
 ## Windows installer
 
 Build on x64 Windows with the .NET Framework compiler and PowerShell.
