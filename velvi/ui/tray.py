@@ -1,44 +1,22 @@
-"""System tray icon with dynamic status dot and full context menu."""
+"""System tray icon with pupil status indicators and full context menu."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, Qt, Signal
-from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QPainter, QPixmap
+from functools import lru_cache
+
+from PySide6.QtCore import QTimer, Signal
+from PySide6.QtGui import QAction, QActionGroup, QIcon
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
-_STATUS_COLORS = {
-    "loading": QColor(240, 185, 70),
-    "idle": QColor(0, 152, 247),
-    "preparing": QColor(90, 185, 255),
-    "playing": QColor(62, 208, 128),
-    "paused": QColor(240, 190, 75),
-    "buffering": QColor(115, 190, 255),
-    "finished": QColor(102, 205, 145),
-    "error": QColor(232, 78, 86),
-}
+from .pulse import BUSY, pulse_icon
+
+_PLAYBACK_LABELS = {"playing": "Speaking", "paused": "Paused", "buffering": "Buffering…"}
+_FRAMES = 20
 
 
-def make_tray_icon(status: str = "idle") -> QIcon:
-    size = 64
-    pm = QPixmap(size, size)
-    pm.fill(Qt.GlobalColor.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    # Main blue blob
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor(0, 152, 247))
-    p.drawEllipse(QPointF(30, 32), 25, 25)
-    # Inner dark eye circle
-    p.setBrush(QColor(0, 78, 124))
-    p.drawEllipse(QPointF(33, 30), 10, 10)
-    # Status badge dot in bottom-right
-    dot = _STATUS_COLORS.get(status, _STATUS_COLORS["idle"])
-    p.setBrush(QColor(15, 20, 28))
-    p.drawEllipse(QPointF(49, 49), 11, 11)
-    p.setBrush(dot)
-    p.drawEllipse(QPointF(49, 49), 8, 8)
-    p.end()
-    return QIcon(pm)
+@lru_cache(maxsize=32)
+def make_tray_icon(status: str = "idle", frame: int = 0) -> QIcon:
+    return pulse_icon(status, frame * 360 / _FRAMES)
 
 
 class ReaderTray(QSystemTrayIcon):
@@ -62,6 +40,11 @@ class ReaderTray(QSystemTrayIcon):
         parent=None,
     ):
         super().__init__(make_tray_icon("loading"), parent)
+        self._status = "loading"
+        self._frame = 0
+        self._spin = QTimer(self)
+        self._spin.setInterval(50)
+        self._spin.timeout.connect(self._animate_loading)
         self.setToolTip("Velvi — Loading engine…")
 
         menu = QMenu()
@@ -131,8 +114,24 @@ class ReaderTray(QSystemTrayIcon):
         if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
             self.open_settings_requested.emit()
 
+    def _animate_loading(self):
+        self._frame = (self._frame + 1) % _FRAMES
+        self.setIcon(make_tray_icon("loading", self._frame))
+
+    def sync_playback(self, state: str) -> None:
+        if state != self._status and state in _PLAYBACK_LABELS:
+            self.set_status(state, _PLAYBACK_LABELS[state])
+
     def set_status(self, status_key: str, text: str) -> None:
-        self.setIcon(make_tray_icon(status_key))
+        self._status = status_key
+        if status_key in BUSY:
+            if not self._spin.isActive():
+                self._frame = 0
+                self.setIcon(make_tray_icon("loading"))
+                self._spin.start()
+        else:
+            self._spin.stop()
+            self.setIcon(make_tray_icon(status_key))
         self._status_action.setText(f"Status: {text}")
         self.setToolTip(f"Velvi — {text}")
 

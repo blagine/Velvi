@@ -118,6 +118,49 @@ def test_settings_roundtrip_and_sanitization(tmp_path: Path):
     assert format_trigger_label("key:0x75") == "F6"
 
 
+def test_dismiss_default_respects_explicit_opt_out(tmp_path):
+    path = tmp_path / "settings.json"
+    assert load_settings(path).dismiss_on_finish
+    path.write_text("{}")
+    assert load_settings(path).dismiss_on_finish
+    save_settings(ReaderSettings(dismiss_on_finish=False), path)
+    assert not load_settings(path).dismiss_on_finish
+
+
+def test_unusable_clone_does_not_enter_library(tmp_path):
+    import soundfile as sf
+    from velvi.voices import import_voice_file, save_recorded_voice
+
+    silent = tmp_path / "silent.wav"
+    dest = tmp_path / "voices"
+    sf.write(silent, np.zeros(SAMPLE_RATE), SAMPLE_RATE)
+    with pytest.raises(ValueError, match="No usable audio"):
+        import_voice_file(silent, "Clip", voices_dir=dest)
+    with pytest.raises(ValueError, match="No usable audio"):
+        save_recorded_voice(np.full(SAMPLE_RATE, np.nan), SAMPLE_RATE, "Mic", voices_dir=dest)
+    assert not list(dest.glob("*.wav"))
+
+
+def test_clone_preview_synthesizes_and_restores_reader_even_on_error(tmp_path):
+    from unittest.mock import Mock, call
+
+    engine = VelvetEngine()
+    engine.voice_source = "anna"
+    engine.tts = Mock()
+    engine.tts.generate.return_value.waveforms = [np.ones(100)]
+    voice = str(tmp_path / "sample.wav")
+    pcm, rate = engine.preview_voice(voice, "A new phrase.")
+    engine.tts.generate.assert_called_once_with(["A new phrase."], profile=False, seed=101)
+    assert len(pcm) == 100 and rate == engine.sample_rate
+    changes = [call(voice, truncate=True), call("anna", truncate=False)]
+    assert engine.tts.use_voice.call_args_list == changes
+    engine.tts.generate.side_effect = RuntimeError("preview failed")
+    with pytest.raises(RuntimeError, match="preview failed"):
+        engine.preview_voice(voice)
+    assert engine.tts.use_voice.call_args_list == changes * 2
+    assert engine.voice_source == "anna"
+
+
 def test_voice_manager_import_record_list_delete(tmp_path: Path):
     import soundfile as sf
     from velvi.voices import delete_managed_voice, import_voice_file, list_custom_voices, save_recorded_voice
@@ -249,6 +292,39 @@ def test_inplace_highlight_overlay_offscreen():
 
 
 # ---------------- 3. Audio player (no hardware output required for state/stretch tests) ----------------
+
+
+def test_short_gestures_have_soft_edges_and_opposite_pitch_motion():
+    import io
+    import wave
+    from velvi.audio_player import EarconPlayer
+
+    cues = EarconPlayer()
+    first, second = cues.pop_times
+    assert .010 < first < .030 and .085 < second - first < .105
+
+    def dominant_frequency(samples, offset_ms):
+        start = SAMPLE_RATE * offset_ms // 1000
+        frame = samples[start:start + SAMPLE_RATE // 50]
+        spectrum = np.abs(np.fft.rfft(frame * np.hanning(len(frame)), n=4096))
+        return np.fft.rfftfreq(4096, 1 / SAMPLE_RATE)[spectrum.argmax()]
+
+    pitches = []
+    for data in (cues._start_wav, cues._stop_wav):
+        with wave.open(io.BytesIO(data), "rb") as wav:
+            assert wav.getframerate() == SAMPLE_RATE
+            assert wav.getnchannels() == 1 and wav.getsampwidth() == 2
+            samples = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2") / 32768
+        assert .1 < len(samples) / SAMPLE_RATE < .2
+        assert samples[0] == samples[-1] == 0
+        assert .1 < np.abs(samples).max() < .25
+        # Both tones land in their second bubble, after the quiet gap.
+        tail_ms = round(second * 1000) + 7
+        pitches.append((dominant_frequency(samples, 10), dominant_frequency(samples, tail_ms)))
+    (pop_onset, pop_tail), (tap_onset, tap_tail) = pitches
+    assert pop_tail > pop_onset + 100
+    assert tap_tail < tap_onset - 40
+    assert pop_tail > 2 * tap_tail
 
 
 def test_earcon_player_nonblocking():

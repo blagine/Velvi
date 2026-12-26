@@ -13,6 +13,10 @@ try {
             $name = $file.FullName.Substring($PWD.Path.Length + 1).Replace('\','/')
             [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $file.FullName, $name) | Out-Null
         }
+        foreach ($cue in @('velvi/sounds/start.wav','velvi/sounds/stop.wav')) {
+            $file = Get-Item -LiteralPath $cue
+            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $file.FullName, $cue) | Out-Null
+        }
         foreach ($item in @('launch_velvi.pyw','LICENSE','installer\windows.lock','installer\prepare.py')) {
             $file = Get-Item $item
             [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $file.FullName, $file.Name) | Out-Null

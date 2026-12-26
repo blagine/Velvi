@@ -1,6 +1,11 @@
 <div align="center">
 
-<h1><img src="assets/velvi-mark.png" width="44" alt="" align="absmiddle"> Velvi</h1>
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/velvi-dark.png">
+    <img src="assets/velvi-light.png" width="132" alt="Velvi">
+  </picture>
+</h1>
 
 **Select text. Press <kbd>MB5</kbd>. Hear it read aloud.**
 

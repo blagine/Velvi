@@ -69,3 +69,6 @@ velvi-cli = "velvi.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["velvi*"]
+
+[tool.setuptools.package-data]
+velvi = ["sounds/start.wav", "sounds/stop.wav"]

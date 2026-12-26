@@ -105,6 +105,8 @@ def import_voice_file(
         raise ValueError("Reference audio is too short (< 0.5s). Use at least 3 seconds for good cloning.")
 
     peak = float(np.max(np.abs(audio))) if audio.size else 0.0
+    if not np.isfinite(peak) or peak < 0.0001:
+        raise ValueError("No usable audio in this clip. Choose a recording with clear speech.")
     if peak > 0.98:
         audio *= 0.95 / peak
 
@@ -132,6 +134,8 @@ def save_recorded_voice(
         raise ValueError("Recording is too short (< 0.5s). Record at least 3 seconds for best voice cloning.")
 
     peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+    if not np.isfinite(peak) or peak < 0.0001:
+        raise ValueError("No usable audio recorded. Check your microphone and try again.")
     if peak > 0.01:
         # Gentle normalization for clean reference cloning
         target_peak = 0.85 if peak < 0.5 or peak > 0.95 else peak

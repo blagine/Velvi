@@ -199,6 +199,7 @@ class ReaderSettings:
     speed: float = 1.0
     volume: float = 0.9
     muted: bool = False
+    soften_sibilance: bool = True
     highlight_mode: str = "word"
     follow_style: str = "on_screen"
     auto_scroll: bool = True
@@ -210,7 +211,7 @@ class ReaderSettings:
     flow_gain: float = FLOW_GAIN
     cpu_threads: int = CPU_THREADS
     codec: str = CODEC
-    dismiss_on_finish: bool = False
+    dismiss_on_finish: bool = True
     start_with_windows: bool = True
     blob_pos: list[int] | None = None
     reader_rect: list[int] | None = None
@@ -219,6 +220,7 @@ class ReaderSettings:
         self.speed = round(clamp_float(self.speed, 0.5, 2.5, 1.0), 2)
         self.volume = round(clamp_float(self.volume, 0.0, 1.0, 0.9), 2)
         self.muted = bool(self.muted)
+        self.soften_sibilance = bool(self.soften_sibilance)
         if self.highlight_mode not in VALID_HIGHLIGHT_MODES:
             self.highlight_mode = "word"
         if self.follow_style not in VALID_FOLLOW_STYLES:

@@ -1,7 +1,9 @@
 """Shared native controls for the Velvi preferences window."""
 
 import math
+import time
 from functools import lru_cache
+from pathlib import Path
 
 from PySide6.QtCore import QTimer, QPointF, QRectF, Qt, QSize
 from PySide6.QtGui import QCursor, QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
@@ -10,6 +12,8 @@ from PySide6.QtWidgets import (
     QAbstractSpinBox, QSpinBox, QDoubleSpinBox, QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea,
     QSizePolicy, QVBoxLayout, QWidget,
 )
+
+from .pulse import draw_pulse, draw_wordmark, wordmark_renderer
 
 _PATHS = {
     "voices": "M3 10v4 M7.5 6v12 M12 3v18 M16.5 7v10 M21 10v4",
@@ -112,24 +116,40 @@ class AudioDrop(QFrame):
         self.setAcceptDrops(True)
         self.load = load
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 25, 18, 25)
-        layout.setSpacing(10)
+        layout.setContentsMargins(16, 20, 16, 20)
+        layout.setSpacing(9)
         mark = label()
         mark.setPixmap(icon("voices", "#77cfff", 34).pixmap(QSize(34, 34)))
         layout.addWidget(mark, alignment=Qt.AlignCenter)
-        layout.addWidget(label("Drop an audio file here", "Title"), alignment=Qt.AlignCenter)
-        layout.addWidget(label("WAV, FLAC or OGG", "Hint"), alignment=Qt.AlignCenter)
-        layout.addWidget(button("Choose file", choose, "Accent", "folder"), alignment=Qt.AlignCenter)
+        layout.addWidget(label("Drop a recording of someone speaking", "CloneTitle"), alignment=Qt.AlignCenter)
+        layout.addWidget(label("One clear voice   ·   3+ seconds   ·   WAV, FLAC or OGG", "Hint"), alignment=Qt.AlignCenter)
+        layout.addSpacing(4)
+        layout.addWidget(button("Choose audio clip", choose, "Primary", "folder"), alignment=Qt.AlignCenter)
+
+    @staticmethod
+    def _audio_path(event):
+        urls = event.mimeData().urls()
+        if len(urls) == 1 and urls[0].isLocalFile():
+            path = Path(urls[0].toLocalFile())
+            if path.suffix.lower() in (".wav", ".wave", ".flac", ".ogg") and path.is_file():
+                return str(path)
+        return None
 
     def dragEnterEvent(self, event):
-        urls = event.mimeData().urls()
-        if len(urls) == 1 and urls[0].isLocalFile() and urls[0].toLocalFile().lower().endswith((".wav", ".wave", ".flac", ".ogg")):
-            event.acceptProposedAction()
-
-    def dropEvent(self, event):
+        if not self._audio_path(event):
+            event.ignore()
+            return
         event.setDropAction(Qt.CopyAction)
         event.accept()
-        self.load(event.mimeData().urls()[0].toLocalFile())
+
+    def dropEvent(self, event):
+        path = self._audio_path(event)
+        if not path:
+            event.ignore()
+            return
+        event.setDropAction(Qt.CopyAction)
+        event.accept()
+        self.load(path)
 
 
 class Switch(QCheckBox):
@@ -176,38 +196,107 @@ class Choice(QComboBox):
             event.ignore()
 
 
+class VelviWordmark(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setAccessibleName("Velvi")
+        self.setFixedSize(68, 42)
+        self.letters = wordmark_renderer()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.translate(0, self.height() / 2)
+        draw_wordmark(p, self.letters, 21)
+        p.end()
+
+
 class VelviEye(QWidget):
     def __init__(self):
         super().__init__()
         self.setFixedSize(42, 42)
         self.offset = QPointF()
+        self.star = 1.0
+        self.loading = False
+        self.blink = self.tilt = 0.0
+        self._start = self._last = time.monotonic()
+        self._click = -10.0
         self.timer = QTimer(self)
+        self.timer.setTimerType(Qt.PreciseTimer)
         self.timer.timeout.connect(self._look)
 
     def showEvent(self, event):
-        self.timer.start(33)
+        self._start = self._last = time.monotonic()
+        self._click = -10.0
+        self.star = 1.0
+        self.blink = self.tilt = 0.0
+        self.offset = QPointF()
+        self.timer.start(16)
 
     def hideEvent(self, event):
         self.timer.stop()
 
+    def set_loading(self, loading):
+        if self.loading == loading:
+            return
+        self.loading = loading
+        if loading:
+            # Start the curl at the pupil's current rendered position.
+            self.offset *= 1 - 0.64 * self.star
+            self.star = 0.0
+        else:
+            self._start = self._last
+            self.tilt = self.blink = 0.0
+            self._click = -10.0
+        self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._click = time.monotonic()
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
     def _look(self):
-        pos = self.mapFromGlobal(QCursor.pos()) - self.rect().center()
+        pos = QPointF(self.mapFromGlobal(QCursor.pos())) - QRectF(self.rect()).center()
+        self._advance(time.monotonic(), pos)
+
+    def _advance(self, now, pos):
+        dt = max(0.0, min(now - self._last, 0.08))
+        self._last = now
+        if self.loading:
+            self.offset *= math.exp(-14 * dt)
+            if self.offset.manhattanLength() < 0.01:
+                self.offset = QPointF()
+            self.update()
+            return
+        phase = (now - self._start) % 7.5
+        tap = now - self._click
         distance = math.hypot(pos.x(), pos.y())
-        delta = QPointF(pos) * (4.7 / max(90, distance)) - self.offset
-        if delta.manhattanLength() > 0.03:
-            self.offset += delta * 0.36
+        gaze = pos * (11 / max(76, distance))
+        # Briefly look around, blink, then unfurl the four points again.
+        # Hover wakes the star. A tap gets a quick squeeze and a twirl.
+        curious = 0.95 < phase < 3.15 and distance > 23
+        target = 0.0 if curious else 1.0
+        blink = max(0.0, 1 - abs(phase - 2.14) / 0.105) if curious else 0.0
+        tilt = 12 * max(0.0, 1 - distance / 60)
+        if tap < 0.85:
+            target = 0.0 if tap < 0.19 else 1.0
+            blink = max(0.0, 1 - abs(tap - 0.135) / 0.105)
+            tilt += 33 * math.sin(2 * math.pi * tap / 0.85) * (1 - tap / 0.85)
+        star = self.star + (target - self.star) * (1 - math.exp(-dt * (21 if tap < 0.85 else 9)))
+        if abs(star - target) < 0.002:
+            star = target
+        tilt += 14 * math.sin(star * math.pi)
+        offset = self.offset + (gaze - self.offset) * (1 - math.exp(-dt * 13))
+        if (abs(self.star - star) > 0.0001 or abs(self.tilt - tilt) > 0.05
+                or self.blink != blink or (offset - self.offset).manhattanLength() > 0.025):
+            self.star, self.tilt, self.blink, self.offset = star, tilt, blink, offset
             self.update()
 
     def paintEvent(self, event):
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.setPen(QPen(QColor("#657fe1"), 2.5, Qt.SolidLine, Qt.RoundCap))
-        p.drawArc(QRectF(2, 2, 38, 38), 45 * 16, 294 * 16)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#03a0f0"))
-        p.drawEllipse(QPointF(21, 21), 15, 15)
-        p.setBrush(QColor("#005fa3"))
-        p.drawEllipse(QPointF(21, 21) + self.offset, 5, 5)
+        draw_pulse(p, self.width(), star=self.star, gaze=self.offset, tilt=self.tilt, blink=self.blink,
+                   status="loading" if self.loading else "idle", angle=(self._last % 1) * 360)
         p.end()
 
 
@@ -330,9 +419,12 @@ QDialog, QScrollArea, QScrollArea > QWidget > QWidget { background: #161923; }
 QWidget { font-family: "Segoe UI"; font-size: 14px; color: #ebeff9; }
 QLabel { background: transparent; border: none; }
 QFrame#Rail { background: #10131c; border-right: 1px solid #262d3d; }
-QLabel#Brand { font-weight: 700; font-size: 23px; }
 QLabel#Heading { font-size: 25px; font-weight: 700; }
 QLabel#Title { font-weight: 600; }
+QLabel#CloneTitle { font-size: 17px; font-weight: 600; color: #e3f5ff; }
+QLabel#Sample { font-size: 17px; color: #dbeaff; }
+QFrame#Recorder { background: #1b2539; border: 1px solid #334e77; border-radius: 14px; }
+QFrame#Recorder QLabel { border: none; }
 QLabel#Hint { color: #9aaac1; font-size: 13px; }
 QLabel#Section { color: #96b4ff; font-weight: 600; font-size: 13px; }
 QLabel#Notice { color: #96c6ff; font-size: 13px; }
@@ -383,7 +475,7 @@ QSlider::handle:horizontal { background: #d3e3ff; width: 15px; margin: -5px 0; b
 QProgressBar { background: #353e51; border: none; border-radius: 4px; max-height: 8px; }
 QProgressBar::chunk { background: #64c3ff; border-radius: 4px; }
 QFrame#Stepper { background: #212735; border: 1px solid #363e50; border-radius: 9px; }
-QFrame#Drop { background: #1b2539; border: 1px dashed #425f94; border-radius: 14px; }
+QFrame#Drop { background: #1b2539; border: 1px dashed #537ec0; border-radius: 14px; }
 QSpinBox, QDoubleSpinBox { background: transparent; border: none; padding: 0; min-height: 32px; }
 QPushButton#Step { color: #9bc8ff; background: transparent; border: none; font-size: 18px; padding: 0; }
 QPushButton#Step:hover { background: #334568; }

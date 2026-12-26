@@ -13,6 +13,8 @@ velvi/settings.json
 *.log
 *.log.*
 *.wav
+!velvi/sounds/start.wav
+!velvi/sounds/stop.wav
 *.wave
 
 # Downloaded models

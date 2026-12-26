@@ -20,6 +20,7 @@ from PySide6.QtWidgets import QApplication
 
 from .config import LOG_PATH
 from .controller import ReaderController
+from .ui.pulse import pulse_icon
 from .win_hooks import SingleInstanceGuard
 
 
@@ -37,6 +38,20 @@ def _configure_logging() -> None:
         sh = logging.StreamHandler(sys.stderr)
         sh.setFormatter(fmt)
         root_log.addHandler(sh)
+
+
+def _set_windows_identity() -> None:
+    """Give the taskbar its own group even when launched through pythonw."""
+    if sys.platform != "win32":
+        return
+    import ctypes
+
+    try:
+        set_id = ctypes.OleDLL("shell32").SetCurrentProcessExplicitAppUserModelID
+        set_id.argtypes = [ctypes.c_wchar_p]
+        set_id("Blagine.Velvi")
+    except OSError as exc:
+        logging.getLogger("velvi").warning("Could not set taskbar identity: %s", exc)
 
 
 def main() -> int:
@@ -63,8 +78,10 @@ def main() -> int:
         log.info("Velvi is already running; exiting duplicate instance.")
         return 0
 
+    _set_windows_identity()
     app = QApplication(sys.argv)
     app.setApplicationName("Velvi")
+    app.setWindowIcon(pulse_icon())
     app.setQuitOnLastWindowClosed(False)
 
     controller = ReaderController(app)

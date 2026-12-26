@@ -82,10 +82,12 @@ class ReaderController(QObject):
         self._ui_active = False
         self._capturing = False
         self._settings_dlg: SettingsDialog | None = None
+        self._engine_loading = False
 
         # Pre-capture & in-place highlight tracking
         self._pending_host_hwnd: int = 0
         self._pending_cursor: QPointF | None = None
+        self._selection_hint: QPointF | None = None
         self._host_hwnd: int = 0
         self._host_rect: QRectF | None = None
         self._word_rects_logical: dict[tuple[int, int], QRectF] = {}
@@ -128,7 +130,7 @@ class ReaderController(QObject):
         # Internal signals
         self._sig_pause_toggle.connect(self._handle_pause_toggle)
         self._sig_read_trigger.connect(self._handle_read_trigger)
-        self._sig_engine_status.connect(self.tray.set_status)
+        self._sig_engine_status.connect(self._engine_status_changed)
         self._sig_captured_text.connect(self._on_text_captured)
         self._sig_synth_error.connect(self._on_synth_error)
         self._sig_playback_finished.connect(self._on_playback_finished)
@@ -145,7 +147,7 @@ class ReaderController(QObject):
         self.blob.mute_toggled.connect(self._toggle_mute)
         self.blob.volume_changed.connect(self._set_volume)
         self.blob.speed_changed.connect(self._set_speed)
-        self.blob.seek_requested.connect(self.player.seek_to_fraction)
+        self.blob.seek_requested.connect(self._seek_to_fraction)
         self.blob.position_committed.connect(self._save_blob_pos)
 
         # Popup overlay signals
@@ -167,6 +169,12 @@ class ReaderController(QObject):
         self._ui_timer = QTimer(self)
         self._ui_timer.setInterval(16)
         self._ui_timer.timeout.connect(self._on_ui_tick)
+
+        # Apply every slider movement to playback, but persist only the final value.
+        self._slider_save = QTimer(self)
+        self._slider_save.setSingleShot(True)
+        self._slider_save.timeout.connect(self._save_sliders)
+        self._slider_retries = 0
 
         # Debounced scroll/resize re-locate timer for On-Screen Flow
         self._relocate_timer = QTimer(self)
@@ -204,6 +212,12 @@ class ReaderController(QObject):
             self.settings.follow_style,
         )
         self._preload_engine_async()
+
+    def _engine_status_changed(self, status: str, text: str) -> None:
+        self._engine_loading = status == "loading"
+        if self._settings_visible():
+            self._settings_dlg.set_engine_loading(self._engine_loading)
+        self.tray.set_status(status, text)
 
     def _preload_engine_async(self) -> None:
         def worker() -> None:
@@ -297,22 +311,23 @@ class ReaderController(QObject):
         self._fruitless_auto_scrolls = 0
         self._clear_hit_snapshot()
 
-        self.earcons.play_start()
-        self.player.start_session(segments, sid)
+        self.player.start_session(segments, sid, start_cue=self.earcons.start_pcm if self.earcons.enabled else None)
 
         # Always show floating compact blob
         self.blob.set_expanded(False, instant=True)
         self.blob.clamp_to_screen(tuple(self.settings.blob_pos) if self.settings.blob_pos else None)
-        self.blob.show()
+        self.blob.popup(self.earcons.pop_times)
 
         # Populate popup overlay state regardless (makes live switching instant)
         self.popup_overlay.set_segments(segments)
         self.popup_overlay.set_status("preparing")
 
         self._host_hwnd = 0 if is_sample else self._pending_host_hwnd
+        self._selection_hint = None if is_sample else self._pending_cursor
+        self._pending_cursor = self._selection_hint
         self._host_rect = None
 
-        if self.settings.highlight_mode == "off":
+        if self.settings.highlight_mode == "off" or self._settings_visible():
             self.inplace_overlay.hide()
             self.popup_overlay.hide()
         elif self.settings.follow_style == "on_screen" and not is_sample and self._host_hwnd:
@@ -336,6 +351,7 @@ class ReaderController(QObject):
             session_id=sid,
             segments=segments,
             on_segment_ready=self._on_segment_ready,
+            smooth_speech=self.settings.soften_sibilance,
             on_error=lambda s_id, msg: self._sig_synth_error.emit(s_id, msg),
         )
         self._active_session = session
@@ -354,7 +370,7 @@ class ReaderController(QObject):
         self._active_segments = []
         self._flat_index_map.clear()
         self._reset_mapping()
-        self.blob.hide()
+        self.blob.dismiss()
         self.inplace_overlay.clear_rects()
         self.inplace_overlay.hide()
         self.popup_overlay.hide()
@@ -363,13 +379,14 @@ class ReaderController(QObject):
 
     # ---------------- In-Place OCR Locator ----------------
 
-    def _is_own_foreground(self, fg_hwnd: int) -> bool:
-        if not fg_hwnd:
-            return False
-        own = {int(self.blob.winId()), int(self.inplace_overlay.winId()), int(self.popup_overlay.winId())}
-        if self._settings_dlg is not None:
-            own.add(int(self._settings_dlg.winId()))
-        return fg_hwnd in own
+    def _settings_visible(self) -> bool:
+        return self._settings_dlg is not None and self._settings_dlg.isVisible()
+
+    def _suspend_follow(self) -> None:
+        # Invalidate outstanding OCR as well as the pixels and mouse hook.
+        self._reset_mapping()
+        self.inplace_overlay.hide()
+        self.popup_overlay.hide()
 
     def _clear_hit_snapshot(self) -> None:
         with self._hit_lock:
@@ -388,7 +405,7 @@ class ReaderController(QObject):
         origin = screen.geometry().topLeft()
         blob_phys = (origin.x() + (bg.x() - origin.x()) * dpr,
                      origin.y() + (bg.y() - origin.y()) * dpr, bg.width() * dpr, bg.height() * dpr)
-        settings_open = bool(self._settings_dlg is not None and self._settings_dlg.isVisible())
+        settings_open = self._settings_visible()
 
         with self._hit_lock:
             self._hit_host_hwnd = self._host_hwnd
@@ -444,7 +461,8 @@ class ReaderController(QObject):
 
     def _on_manual_scroll(self) -> None:
         if (not self._ui_active or self.settings.follow_style != "on_screen"
-                or self.settings.highlight_mode == "off" or get_foreground_root_hwnd() != self._host_hwnd):
+                or self.settings.highlight_mode == "off" or self._settings_visible()
+                or get_foreground_root_hwnd() != self._host_hwnd):
             return
         now = time.monotonic()
         self._manual_scroll_until = now + 4.0
@@ -474,6 +492,7 @@ class ReaderController(QObject):
             not self._ui_active
             or self.settings.follow_style != "on_screen"
             or self.settings.highlight_mode == "off"
+            or self._settings_visible()
             or not self._host_hwnd
             or self._locating
             or self._relocate_timer.isActive()
@@ -485,6 +504,8 @@ class ReaderController(QObject):
                 self._relocate_timer.start(250)
             return
         snap = self.player.get_timeline()
+        if snap.get("state") == "finished":
+            return
         expected_flat = self._flat_index_map.get((snap["active_seg"], snap["active_word"]))
         cap = capture_window_image(self._host_hwnd)
         if cap is None:
@@ -545,7 +566,7 @@ class ReaderController(QObject):
         if session_id != self._session_counter or seq != self._locate_seq or not self._ui_active:
             return
         self._locating = False
-        if self.settings.follow_style != "on_screen" or self.settings.highlight_mode == "off":
+        if self.settings.follow_style != "on_screen" or self.settings.highlight_mode == "off" or self._settings_visible():
             return
 
         if get_foreground_root_hwnd() != self._host_hwnd:
@@ -572,6 +593,9 @@ class ReaderController(QObject):
                     self._fruitless_auto_scrolls = 0
                 self._auto_reference = None
             snap = self.player.get_timeline()
+            if snap.get("state") == "finished":
+                self._suspend_follow()
+                return
             self.inplace_overlay.set_active(self.settings.highlight_mode, snap["active_seg"], snap["active_word"])
             self._apply_mapping(res)
             if not self.inplace_overlay.isVisible():
@@ -607,22 +631,42 @@ class ReaderController(QObject):
         self.tray.set_status("error", message)
 
     def _on_playback_finished(self) -> None:
-        if not self._ui_active:
+        # The audio thread may have queued this signal just before a restart.
+        if not self._ui_active or self.player.get_timeline()["state"] != "finished":
             return
         if self.settings.dismiss_on_finish:
             self.stop_reading(play_earcon=False)
         else:
-            self.popup_overlay.set_status("finished")
+            self._suspend_follow()
             self.tray.set_status("finished", "Finished")
 
     # ---------------- Controls ----------------
 
     def _toggle_pause(self) -> None:
+        snap = self.player.get_timeline()
+        replay = snap["state"] == "finished" or (snap["state"] == "paused" and snap.get("at_end"))
         new_state = self.player.toggle_pause()
         if new_state == "paused":
             self.tray.set_status("paused", "Paused")
         elif new_state == "playing":
+            if replay:
+                self._restart_follow()
             self.tray.set_status("playing", "Speaking")
+
+    def _restart_follow(self) -> None:
+        self._suspend_follow()
+        self._pending_cursor = self._selection_hint
+        self._retry_empty = self._fruitless_auto_scrolls = 0
+        self._last_auto_scroll_ts = self._manual_scroll_until = 0.0
+        self._auto_reference = None
+        self.popup_overlay.set_segments(self._active_segments)
+        self._sync_active_overlay_visibility()
+
+    def _seek_to_fraction(self, fraction: float) -> None:
+        replay = self.player.get_timeline()["state"] == "finished"
+        self.player.seek_to_fraction(fraction)
+        if replay:
+            self._restart_follow()
 
     def _on_word_clicked(self, seg_idx: int, word_idx: int) -> None:
         self.player.seek_to_word(seg_idx, word_idx)
@@ -639,10 +683,9 @@ class ReaderController(QObject):
     def _sync_active_overlay_visibility(self) -> None:
         if not self._ui_active:
             return
-        if self.settings.highlight_mode == "off":
-            self.inplace_overlay.hide()
-            self.popup_overlay.hide()
-            self._reset_mapping()
+        if (self.settings.highlight_mode == "off" or self._settings_visible()
+                or self.player.get_timeline()["state"] == "finished"):
+            self._suspend_follow()
         elif self.settings.follow_style == "on_screen" and self._host_hwnd:
             self.popup_overlay.hide()
             if not self.inplace_overlay.isVisible():
@@ -706,12 +749,28 @@ class ReaderController(QObject):
         self.settings.muted = False
         self.player.set_volume(self.settings.volume)
         self.player.set_muted(False)
-        save_settings(self.settings)
+        self._schedule_slider_save()
 
     def _set_speed(self, speed: float) -> None:
         self.settings.speed = round(max(0.5, min(2.5, speed)), 2)
         self.player.set_speed(self.settings.speed)
-        save_settings(self.settings)
+        self._schedule_slider_save()
+
+    def _schedule_slider_save(self) -> None:
+        self._slider_retries = 3
+        self._slider_save.start(160)
+
+    def _save_sliders(self) -> None:
+        try:
+            save_settings(self.settings)
+        except PermissionError as exc:
+            # Windows can briefly deny atomic replacement while a reader has
+            # settings.json open. Retry on the event loop without blocking audio.
+            if self._slider_retries:
+                self._slider_retries -= 1
+                self._slider_save.start(250)
+            else:
+                log.warning("Could not save playback controls: %s", exc)
 
     def _set_start_with_windows(self, enabled: bool) -> None:
         self.settings.start_with_windows = bool(enabled)
@@ -760,7 +819,10 @@ class ReaderController(QObject):
             normalizer_mode=norm_mode,
         )
         dlg.settings_saved.connect(self._apply_settings)
+        dlg.set_engine_loading(self._engine_loading)
         dlg.reload_engine_requested.connect(self._preload_engine_async)
+        dlg.finished.connect(self._sync_active_overlay_visibility)
+        self._suspend_follow()
         self._settings_dlg = dlg
         dlg.show()
         dlg.raise_()
@@ -818,6 +880,7 @@ class ReaderController(QObject):
         self._last_tick_ts = now
 
         snap = self.player.get_timeline()
+        self.tray.sync_playback(snap["state"])
         rms, bands = self.player.get_visualizer_frame()
 
         self.blob.set_state_snapshot(
@@ -835,14 +898,18 @@ class ReaderController(QObject):
             vis_rms=rms,
             vis_bands=bands,
         )
-        self.blob.tick(dt=dt)
+        self.blob.tick(dt=dt, cue_start=self.player.cue_start)
 
-        if self.settings.highlight_mode == "off":
+        if self.settings.highlight_mode == "off" or self._settings_visible() or snap["state"] == "finished":
+            if self.inplace_overlay.isVisible() or self.popup_overlay.isVisible() or self._locating:
+                self._suspend_follow()
             return
 
         if self.settings.follow_style == "on_screen" and self._host_hwnd:
             self._tick_inplace_overlay(snap, now, dt)
-        elif self.popup_overlay.isVisible():
+        else:
+            if not self.popup_overlay.isVisible():
+                self._sync_active_overlay_visibility()
             self.popup_overlay.set_status(snap["state"], snap.get("error", ""))
             self.popup_overlay.update_highlight(
                 self.settings.highlight_mode,
@@ -854,9 +921,7 @@ class ReaderController(QObject):
 
     def _tick_inplace_overlay(self, snap: dict, now: float, dt: float) -> None:
         fg = get_foreground_root_hwnd()
-        host_visible = is_window_valid_and_visible(self._host_hwnd) and (
-            fg == self._host_hwnd or self._is_own_foreground(fg)
-        )
+        host_visible = fg == self._host_hwnd and is_window_valid_and_visible(self._host_hwnd)
         if not host_visible:
             if self.inplace_overlay.isVisible():
                 self.inplace_overlay.hide()
@@ -936,6 +1001,10 @@ class ReaderController(QObject):
 
     def shutdown(self) -> None:
         log.info("Shutting down Velvi…")
+        if self._slider_save.isActive():
+            self._slider_save.stop()
+            self._slider_retries = 0
+            self._save_sliders()
         self._ui_timer.stop()
         self._relocate_timer.stop()
         if self._active_session is not None:

@@ -16,11 +16,13 @@ from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
     QProgressBar, QSlider, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
+from .pulse import pulse_icon
 from .settings_widgets import (
     AudioDrop, Choice, ElidedLabel, Stepper, STYLE, Switch, VelviEye, VoiceMark, WaveArt, button,
-    icon, label, row, scroll_page, section,
+    VelviWordmark, icon, label, row, scroll_page, section,
 )
 import sounddevice as sd
+from ..speech_audio import prepare_speech
 
 from ..config import (
     CPU_THREADS,
@@ -80,6 +82,7 @@ class SettingsDialog(QDialog):
     ):
         super().__init__(parent)
         self.setWindowTitle("Velvi Settings")
+        self.setWindowIcon(pulse_icon())
         self.setMinimumSize(704, 480)
         screen = self.screen().availableGeometry()
         self.resize(min(846, screen.width() - 50), min(654, screen.height() - 72))
@@ -117,8 +120,12 @@ class SettingsDialog(QDialog):
         nav.setSpacing(5)
         brand = QHBoxLayout()
         brand.setContentsMargins(20, 0, 0, 0)
-        brand.addWidget(VelviEye())
-        brand.addWidget(label("Velvi", "Brand"), 1)
+        brand.setSpacing(9)
+        self._eye = VelviEye()
+        self._engine_loading = False
+        brand.addWidget(self._eye)
+        brand.addWidget(VelviWordmark())
+        brand.addStretch()
         nav.addLayout(brand)
         nav.addSpacing(24)
         self._tabs = QStackedWidget()
@@ -197,7 +204,7 @@ class SettingsDialog(QDialog):
         words = QVBoxLayout()
         words.setSpacing(4)
         words.addWidget(label(title, "Heading"))
-        hint = label(description, "Hint")
+        hint = label(description, "Hint") if isinstance(description, str) else description
         hint.setWordWrap(True)
         words.addWidget(hint)
         header.addLayout(words, 1)
@@ -222,8 +229,8 @@ class SettingsDialog(QDialog):
 
     def _build_voices_tab(self):
         self._voice_pages = QStackedWidget()
-        self._add_voice = button("Add voice", lambda: self._show_create(True), "Accent", "add")
-        page, layout = self._header("Voices", "Choose a reading voice or preview a sample.", self._add_voice)
+        self._add_voice = button("Clone voice", lambda: self._show_create(True), "Primary", "add")
+        page, layout = self._header("Voices", "Preview a reader or clone a voice from a short recording.", self._add_voice)
         tools = QHBoxLayout()
         tools.setContentsMargins(0, 0, 8, 0)
         tools.setSpacing(8)
@@ -260,38 +267,52 @@ class SettingsDialog(QDialog):
 
     def _build_create(self):
         self._back_btn = button("Voices", lambda: self._show_create(False), "Ghost", "back")
-        page, layout = self._header("Add voice", "New voices are saved to your library on this device.", self._back_btn)
+        self._method_text = label("", "Hint")
+        page, layout = self._header("Clone voice", self._method_text, self._back_btn)
         scroller, form = scroll_page()
         layout.addWidget(scroller)
         self._methods = QButtonGroup(self)
         tabs = QHBoxLayout()
         tabs.setSpacing(8)
-        for i, (name, glyph) in enumerate((("Import file", "folder"), ("Record", "mic"), ("Generate", "spark"))):
+        for i, (name, glyph) in enumerate((("Audio clip", "voices"), ("Microphone", "mic"), ("Generate", "spark"))):
             btn = button(name, None, "", glyph)
             btn.setCheckable(True)
             self._methods.addButton(btn, i)
             tabs.addWidget(btn)
         self._methods.button(0).setChecked(True)
         form.addLayout(tabs)
-        section(form, "Voice name")
+        name_row = QHBoxLayout()
+        name_row.setSpacing(12)
+        name_row.addWidget(label("Voice name", "Section"))
         self._clone_name = QLineEdit()
-        self._clone_name.setPlaceholderText("Optional name")
-        form.addWidget(self._clone_name)
+        self._clone_name.setAccessibleName("Voice name")
+        self._clone_name.setPlaceholderText("Optional name for your library")
+        name_row.addWidget(self._clone_name, 1)
+        form.addSpacing(14)
+        form.addLayout(name_row)
         self._forms = []
         for index in range(3):
             panel = QWidget()
             body = QVBoxLayout(panel)
-            body.setContentsMargins(0, 20, 0, 0)
+            body.setContentsMargins(0, 14, 0, 0)
             body.setSpacing(12)
             if index == 0:
                 body.addWidget(AudioDrop(self._import_audio_clone, self._import_path))
-                note = label("For a clear clone, use at least 3 seconds of speech from one person.", "Hint")
+                note = label("Use a voice you have permission to clone. The clip stays on your PC.", "Hint")
                 note.setWordWrap(True)
                 body.addWidget(note)
             elif index == 1:
-                body.addWidget(label("Speak naturally for 4–10 seconds in a quiet room.", "Hint"))
+                recorder = QFrame()
+                recorder.setObjectName("Recorder")
+                card = QVBoxLayout(recorder)
+                card.setContentsMargins(18, 16, 18, 16)
+                card.setSpacing(12)
+                card.addWidget(label("Try reading this aloud", "Section"))
+                sample = label("“I like to take the long way home when the sky turns pink just before sunset.”", "Sample")
+                sample.setWordWrap(True)
+                card.addWidget(sample)
                 recording = QHBoxLayout()
-                self._mic_btn = button("Start recording", self._toggle_mic_recording, "Primary", "mic")
+                self._mic_btn = button("Record my voice", self._toggle_mic_recording, "Primary", "mic")
                 self._mic_timer_lbl = label("00:00")
                 self._mic_meter = QProgressBar()
                 self._mic_meter.setRange(0, 100)
@@ -300,12 +321,14 @@ class SettingsDialog(QDialog):
                 recording.addWidget(self._mic_btn)
                 recording.addWidget(self._mic_timer_lbl)
                 recording.addWidget(self._mic_meter, 1)
-                body.addLayout(recording)
+                card.addLayout(recording)
+                body.addWidget(recorder)
                 self._discard = button("Discard recording", self._discard_recording, "Ghost")
                 self._discard.hide()
                 body.addWidget(self._discard, alignment=Qt.AlignLeft)
+                body.addWidget(label("Record in a quiet room. Your recording stays on your PC.", "Hint"))
             else:
-                body.addWidget(label("Describe the voice", "Title"))
+                body.addWidget(label("Voice description", "Title"))
                 self._gen_desc = QLineEdit()
                 self._gen_desc.setPlaceholderText("A warm, calm narrator with crisp diction")
                 body.addWidget(self._gen_desc)
@@ -338,9 +361,16 @@ class SettingsDialog(QDialog):
             form.addWidget(panel)
         self._methods.idClicked.connect(self._show_method)
         form.addStretch()
+        self._show_method(0)
         return page
 
     def _show_method(self, index):
+        detail = (
+            "Choose a short recording. Velvi will read new text in the speaker’s voice.",
+            "Record 4–10 seconds of natural speech. Hear Velvi read new text in your voice.",
+            "Describe a new voice and Velvi will generate it on your PC without a recording.",
+        )[index]
+        self._method_text.setText(detail)
         for i, panel in enumerate(self._forms):
             panel.setVisible(i == index)
 
@@ -396,6 +426,9 @@ class SettingsDialog(QDialog):
         self._vol_lbl.setFixedWidth(42)
         self._vol_slider.valueChanged.connect(lambda v: self._vol_lbl.setText(f"{v}%"))
         row(form, "Volume", self._vol_slider, extra=self._vol_lbl)
+        self._soften = Switch(self._original.soften_sibilance)
+        row(form, "Smooth speech", self._soften,
+            "Read related sentences together, vary emphasis and soften hiss.")
         section(form, "Follow along")
         self._hl_combo = self._choice([("Word", "word"), ("Sentence", "sentence"), ("Off", "off")], self._original.highlight_mode, 170)
         row(form, "Highlight", self._hl_combo)
@@ -527,7 +560,16 @@ class SettingsDialog(QDialog):
         self._filter_voices()
         self._sync_rows()
 
+    def set_engine_loading(self, loading):
+        self._engine_loading = loading
+        self._sync_eye()
+
+    def _sync_eye(self):
+        loading = self._engine_loading or self._prompt_busy or (self._preview_source is not None and not self._playing)
+        self._eye.set_loading(loading)
+
     def _sync_rows(self):
+        self._sync_eye()
         for source, (frame, check, play) in self._voice_rows.items():
             chosen = os.path.normcase(source) == os.path.normcase(self._selected_voice)
             if frame.property("chosen") != chosen:
@@ -536,7 +578,7 @@ class SettingsDialog(QDialog):
                 frame.style().polish(frame)
                 check.setVisible(chosen)
             playing = source == self._preview_source
-            frame.findChild(VoiceMark).set_playing(playing and self._playing)
+            frame.findChild(VoiceMark).set_playing(playing)
             play.setIcon(icon("stop" if playing else "play", "#eaf2ff", 16))
             action = "Stop preview" if playing else f"Preview {Path(source).stem}"
             play.setToolTip(action)
@@ -570,10 +612,13 @@ class SettingsDialog(QDialog):
         self._preview_source = source
         self._sync_rows()
         token = self._preview_id
+        smooth_speech = self._soften.isChecked()
 
         def worker():
             try:
                 pcm, rate = self._engine.preview_voice(source)
+                if smooth_speech:
+                    pcm = prepare_speech(pcm, rate)
                 self._sig_preview_ready.emit(token, pcm, rate, "")
             except Exception as exc:
                 self._sig_preview_ready.emit(token, None, 0, str(exc))
@@ -600,13 +645,13 @@ class SettingsDialog(QDialog):
         self._voice_filter.clear()
         self._voice_kind.setCurrentIndex(0)
         self._refresh_voice_list()
-        self._set_voice_status("Voice added. Save changes to use it for reading.")
+        self._set_voice_status("Voice added. Press play to hear a sample, then save changes to use this voice.")
         self._show_create(False)
 
     def _import_audio_clone(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "Import Reference Voice Audio (3+ seconds)",
+            "Clone a voice from a speech recording",
             str(Path.home()),
             "Audio Files (*.wav *.wave *.flac *.ogg)",
         )
@@ -626,7 +671,7 @@ class SettingsDialog(QDialog):
         if not self._mic.recording:
             try:
                 self._mic.start()
-                self._mic_btn.setText("Stop and save")
+                self._mic_btn.setText("Stop and save clone")
                 self._mic_btn.setIcon(icon("stop"))
                 self._discard.show()
                 self._mic_timer.start()
@@ -640,12 +685,12 @@ class SettingsDialog(QDialog):
                 self._clone_name.clear()
                 self._added(entry.source)
             except Exception as exc:
-                QMessageBox.warning(self, "Recording Too Short", str(exc))
+                QMessageBox.warning(self, "Could not save voice", str(exc))
 
     def _discard_recording(self):
         self._mic_timer.stop()
         pcm = self._mic.stop()
-        self._mic_btn.setText("Start recording")
+        self._mic_btn.setText("Record my voice")
         self._mic_btn.setIcon(icon("mic"))
         self._mic_meter.setValue(0)
         self._mic_timer_lbl.setText("00:00")
@@ -701,6 +746,7 @@ class SettingsDialog(QDialog):
             self._prompt_status.setText("Enter a short voice description first.")
             return
         self._prompt_busy = True
+        self._sync_eye()
         self._gen_btn.setEnabled(False)
         self._gen_btn.setText("Generating…")
         self._prompt_status.setText("Preparing voice generator…")
@@ -735,6 +781,7 @@ class SettingsDialog(QDialog):
     def _on_prompt_voice_done(self, path: str, err: str) -> None:
         self._prompt_progress.hide()
         self._prompt_busy = False
+        self._sync_eye()
         self._gen_btn.setEnabled(True)
         self._gen_btn.setText("Generate voice")
         self._update_actions()
@@ -830,6 +877,7 @@ class SettingsDialog(QDialog):
         updated.dismiss_on_finish = self._chk_dismiss.isChecked()
         updated.speed = round(self._speed_spin.value(), 2)
         updated.volume = round(self._vol_slider.value() / 100.0, 2)
+        updated.soften_sibilance = self._soften.isChecked()
         updated.highlight_mode = str(self._hl_combo.currentData())
         updated.follow_style = str(self._style_combo.currentData())
         updated.reader_font_size = int(self._font_spin.value())

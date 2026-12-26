@@ -147,6 +147,123 @@ def test_dac_time_across_segments_and_finish(monkeypatch):
         player.close()
 
 
+@pytest.mark.parametrize("samples", [100, 256 + round(1000 * SegmentAudioPlayer.PAUSE_S)])
+def test_pause_on_last_queued_block_can_replay(monkeypatch, samples):
+    monkeypatch.setattr(SegmentAudioPlayer, "_ensure_stream", lambda self: None)
+    player = SegmentAudioPlayer(sample_rate=1000)
+    try:
+        player.start_session(segment_text("One."), 1)
+        player.add_segment_audio(1, 0, np.ones(samples, np.float32))
+        out = np.zeros((256, 1), np.float32)
+        times = SimpleNamespace(outputBufferDacTime=1.2, currentTime=1.)
+        player._audio_callback(out, len(out), times, None)
+        player.toggle_pause()
+        player._audio_callback(out, len(out), times, None)
+        assert player.get_timeline()["state"] == "paused"
+        assert player.toggle_pause() == "playing"
+        assert player.get_timeline()["elapsed_s"] == 0
+        player._audio_callback(out, len(out), times, None)
+        assert np.any(out)
+    finally:
+        player.close()
+
+
+def test_slider_save_retries_with_latest_values(monkeypatch, tmp_path):
+    from velvi import controller
+    from velvi.config import load_settings, save_settings
+
+    app = QApplication.instance() or QApplication([])
+    path = tmp_path / "settings.json"
+    monkeypatch.setattr(controller, "set_startup_enabled", lambda _: None)
+    monkeypatch.setattr(controller, "load_settings", controller.ReaderSettings)
+    attempts = []
+
+    def save(settings):
+        attempts.append(settings.volume)
+        if len(attempts) == 1:
+            raise PermissionError("File busy")
+        save_settings(settings, path)
+
+    monkeypatch.setattr(controller, "save_settings", save)
+    reader = controller.ReaderController(app)
+    try:
+        reader._set_volume(.25)
+        reader._set_volume(.66)
+        assert reader.player.get_timeline()["volume"] == .66 and not attempts
+        timer = reader._slider_save
+        assert timer.isActive()
+        timer.stop()
+        timer.timeout.emit()
+        assert timer.isActive() and attempts == [.66]
+        reader._set_volume(.82)
+        reader._set_speed(1.25)
+        timer.stop()
+        timer.timeout.emit()
+        saved = load_settings(path)
+        assert (saved.volume, saved.speed) == (.82, 1.25)
+        assert attempts == [.66, .82] and not timer.isActive()
+    finally:
+        reader._slider_save.stop()
+        reader.player.close()
+        reader.inplace_overlay.close()
+        reader.blob.close()
+        reader.popup_overlay.close()
+
+
+@pytest.mark.parametrize("seek", [False, True])
+def test_settings_and_replay_reject_stale_word_boxes(monkeypatch, seek):
+    from velvi import controller
+    from PySide6.QtCore import Qt
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(controller, "set_startup_enabled", lambda _: None)
+    monkeypatch.setattr(controller, "get_foreground_root_hwnd", lambda: 17)
+    monkeypatch.setattr(controller, "load_settings", lambda: controller.ReaderSettings(dismiss_on_finish=False))
+    reader = controller.ReaderController(app)
+    try:
+        reader._host_hwnd = 17
+        reader._ui_active = True
+        reader._selection_hint = QPointF(32, 27)
+        reader._active_segments = segment_text("One two.")
+        snap = dict(state="playing", active_seg=0, active_word=1)
+        reader.player.get_timeline = lambda: snap
+        old = locator.LocateResult({(0, 1): QRectF(25, 20, 40, 13)}, {(0, 1): (25, 20, 40, 13)},
+                                   1, 1, QRectF(0, 0, 500, 300), 0)
+        seq = reader._locate_seq
+        reader._apply_mapping(old)
+        assert reader._hit_enabled
+        dlg = controller.SettingsDialog(reader.settings, ["anna"])
+        dlg.setAttribute(Qt.WA_DontShowOnScreen)
+        monkeypatch.setattr(controller, "SettingsDialog", lambda *a, **kw: dlg)
+        reader.inplace_overlay.setAttribute(Qt.WA_DontShowOnScreen)
+        reader._open_settings()
+        reader._on_locate_done(reader._session_counter, seq, (old, None))
+        assert not reader._hit_enabled and not reader.inplace_overlay._word_rects
+        snap["state"] = "finished"
+        dlg.reject()
+        reader._on_playback_finished()
+        assert not reader.inplace_overlay.isVisible() and not reader.popup_overlay.isVisible()
+        reader._fruitless_auto_scrolls = 3
+        requests = []
+        reader._trigger_relocate = lambda: requests.append(reader._pending_cursor)
+        if seek:
+            reader.player.seek_to_fraction = lambda _: snap.update(state="playing")
+            reader.blob.seek_requested.emit(.2)
+        else:
+            reader.player.toggle_pause = lambda: snap.update(state="playing") or "playing"
+            reader._toggle_pause()
+        reader._on_playback_finished()  # late notification from the previous pass
+        assert reader._ui_active and reader.inplace_overlay.isVisible()
+        assert requests == [reader._selection_hint] and not reader._fruitless_auto_scrolls
+        assert not reader._hit_enabled and not reader.inplace_overlay._word_rects
+    finally:
+        reader._relocate_timer.stop()
+        reader.player.close()
+        reader.inplace_overlay.close()
+        reader.blob.close()
+        reader.popup_overlay.close()
+
+
 def test_seek_before_synthesis_resolves_actual_word(monkeypatch):
     monkeypatch.setattr(SegmentAudioPlayer, "_ensure_stream", lambda self: None)
     player = SegmentAudioPlayer(sample_rate=1000)

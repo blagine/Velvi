@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from difflib import SequenceMatcher
 import logging
 from pathlib import Path
@@ -10,7 +11,7 @@ import unicodedata
 
 import numpy as np
 
-from .text_segments import TextSegment
+from .text_segments import TextSegment, align_words_to_audio
 
 log = logging.getLogger("velvi.alignment")
 
@@ -45,6 +46,50 @@ def spoken_words(segment: TextSegment) -> list[tuple[int, str]]:
             for token in re.findall(r"[A-Z]+(?:'[A-Z]+)*", text):
                 result.append((owner, token))
     return result
+
+
+def align_passage(aligner, segments: list[TextSegment], pcm: np.ndarray, rate: int):
+    """Restore per-sentence seeks after one continuous performance.
+
+    Work on copies until every boundary is verified. A failed alignment must
+    leave the player's original estimates intact for single-sentence synthesis.
+    """
+    text = " ".join(s.normalized_text or s.speak_text for s in segments)
+    words = [replace(w) for s in segments for w in s.words]
+    passage = TextSegment(0, text, text, normalized_text=text, words=words)
+    align_words_to_audio(passage, pcm, rate)
+    if not aligner.align(passage, pcm, rate):
+        return None
+
+    # Cut in the quietest 10 ms just before the next onset. The slices
+    # partition the original samples exactly, even across a breath.
+    offsets = np.cumsum([0] + [len(s.words) for s in segments])
+    cuts = [0]
+    hop = rate // 100
+    for offset in offsets[1:-1]:
+        onset = round(words[offset].start_s * rate)
+        lower = round(words[offset - 1].start_s * rate) + 3 * hop
+        count = min(12, (onset - lower) // hop)
+        if count < 1 or onset >= len(pcm):
+            return None
+        start = onset - count * hop
+        frames = pcm[start:onset].reshape(count, hop)
+        quietest = int(np.argmin(np.mean(frames * frames, axis=1)))
+        cuts.append(start + quietest * hop + hop // 2)
+    cuts.append(len(pcm))
+    if any(b - a < rate * 0.10 for a, b in zip(cuts, cuts[1:])):
+        return None
+
+    clips = []
+    for i, segment in enumerate(segments):
+        start, end = cuts[i:i + 2]
+        duration = (end - start) / rate
+        for word, aligned in zip(segment.words, words[offsets[i]:offsets[i + 1]]):
+            word.start_s = min(duration, max(0.0, aligned.start_s - start / rate))
+            word.end_s = min(duration, max(word.start_s, aligned.end_s - start / rate))
+        segment.actual_duration_s = duration
+        clips.append(pcm[start:end])
+    return clips
 
 
 class WordAligner:

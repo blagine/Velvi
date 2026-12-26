@@ -14,7 +14,6 @@ from typing import Callable
 import uuid
 
 import numpy as np
-import soundfile as sf
 
 from .config import (
     CAPACITY,
@@ -32,7 +31,8 @@ from .config import (
 )
 from .text_segments import TextSegment, align_words_to_audio
 from .model_download import BASE, READER_MODELS, VOICE_MODELS, download, prepare_voice_weights
-from .word_alignment import WordAligner
+from .word_alignment import WordAligner, align_passage
+from .speech_audio import prepare_speech
 from .voices import slugify_voice_name
 
 log = logging.getLogger("velvi.engine")
@@ -83,11 +83,13 @@ class SynthesisSession:
         on_segment_ready: Callable[[int, int, np.ndarray], None],
         on_status: Callable[[str], None] | None = None,
         on_error: Callable[[int, str], None] | None = None,
+        smooth_speech: bool = False,
     ):
         self.engine = engine
         self.session_id = session_id
         self.segments = segments
         self._on_segment_ready = on_segment_ready
+        self._smooth_speech = smooth_speech
         self._on_status = on_status
         self._on_error = on_error
 
@@ -147,7 +149,7 @@ class SynthesisSession:
             if cursor is not None and not self.cancel_event.is_set():
                 self._ensure_normalized_batch([cursor])
                 if not self.cancel_event.is_set():
-                    self._synthesize_one(cursor)
+                    self._synthesize_next(cursor)
                     cursor = cursor + 1
 
             # Normalize just ahead of playback. A long selection must not
@@ -158,11 +160,14 @@ class SynthesisSession:
                 if nxt is None:
                     break
                 if nxt not in self._normalized:
-                    stop = min(nxt + batch_size, len(self.segments))
+                    # A short opening like "Wait." can run out before a full
+                    # batch finishes. Prepare its successor on its own first.
+                    short_intro = nxt == 1 and self.segments[0].duration_s < 1.2
+                    stop = min(nxt + (1 if short_intro else batch_size), len(self.segments))
                     self._ensure_normalized_batch(list(range(nxt, stop)))
                 if self.cancel_event.is_set():
                     return
-                self._synthesize_one(nxt)
+                self._synthesize_next(nxt)
                 cursor = nxt + 1
         except Exception as exc:
             if not self.cancel_event.is_set():
@@ -170,13 +175,73 @@ class SynthesisSession:
                 if self._on_error:
                     self._on_error(self.session_id, str(exc))
 
+    def _passage(self, idx: int) -> list[TextSegment]:
+        # Avoid waiting for a long passage at startup or right after a
+        # very short opener. Never read across a paragraph or a prior seek.
+        opening = idx == 0 or (idx == 1 and self.segments[0].duration_s < 1.2)
+        limit = 11 if opening else 32
+        group = []
+        words = 0
+        for s in self.segments[idx:idx + 3]:
+            words += len(s.words)
+            if s.index in self._done or (group and s.paragraph_break_before) or words > limit:
+                break
+            if not s.display_text.rstrip("’”\"')]").endswith((".", "!", "?")):
+                break
+            group.append(s)
+        return group
+
+    def _synthesize_next(self, idx: int) -> None:
+        group = self._passage(idx) if self._smooth_speech and self.engine.aligner is not None else []
+        if len(group) < 2:
+            self._synthesize_one(idx)
+            return
+        self._ensure_normalized_batch([s.index for s in group])
+        if self.cancel_event.is_set():
+            return
+        clips = None
+        try:
+            lines = [s.normalized_text or s.speak_text for s in group]
+            result = self.engine.synthesize_passage(lines, seed=101 + idx)
+            if self.cancel_event.is_set():
+                return
+            if result is not None:
+                pcm, count = result
+                group = group[:count]
+                rate = self.engine.sample_rate
+                pcm = prepare_speech(
+                    pcm, rate, lead_ms=110 if idx else 70,
+                    tail_ms=205 if idx + count < len(self.segments) else 150,
+                    paragraph=group[0].paragraph_break_before,
+                )
+                clips = align_passage(self.engine.aligner, group, pcm, rate)
+        except Exception as exc:
+            log.warning("Falling back to sentence speech at %d: %s", idx, exc)
+        if clips is not None:
+            for s, clip in zip(group, clips):
+                self._deliver(s.index, clip)
+        elif not self.cancel_event.is_set():
+            self._synthesize_one(idx)
+
     def _synthesize_one(self, idx: int) -> None:
         seg = self.segments[idx]
         text = (seg.normalized_text or seg.speak_text).strip() or seg.speak_text.strip()
         t0 = time.perf_counter()
-        pcm = self.engine.synthesize_sentence(text)
+        # Distinct but repeatable takes stop the voice resetting to exactly
+        # the same delivery on each sentence. Replays reuse the cached audio.
+        pcm = self.engine.synthesize_sentence(text, seed=101 + idx if self._smooth_speech else 101)
         if self.cancel_event.is_set():
             return
+        if self._smooth_speech:
+            # Independent generations each include a lead-in and a tail.
+            # Retain more space at paragraph boundaries than between clauses.
+            tail = 205 if idx + 1 < len(self.segments) else 150
+            if seg.display_text.endswith((",", ";", ":", "—", "–")):
+                tail = 120
+            pcm = prepare_speech(
+                pcm, self.engine.sample_rate, lead_ms=110 if idx else 70,
+                tail_ms=tail, paragraph=seg.paragraph_break_before,
+            )
         align_words_to_audio(seg, pcm, sample_rate=self.engine.sample_rate)
         aligner = self.engine.aligner
         if aligner is not None:
@@ -185,11 +250,14 @@ class SynthesisSession:
             except Exception as exc:
                 log.warning("Using estimated timing for segment %d: %s", idx, exc)
         dt_ms = (time.perf_counter() - t0) * 1000.0
+        log.debug("Segment %d ready: %.2fs audio in %.0f ms", idx, len(pcm) / self.engine.sample_rate, dt_ms)
+        self._deliver(idx, pcm)
+
+    def _deliver(self, idx, pcm):
         if self.cancel_event.is_set():
             return
         with self._lock:
             self._done.add(idx)
-        log.debug("Segment %d ready: %.2fs audio in %.0f ms", idx, len(pcm) / self.engine.sample_rate, dt_ms)
         # The playback stream is always 48 kHz, including in the lighter codec mode.
         if self.engine.sample_rate != SAMPLE_RATE:
             import torch
@@ -356,33 +424,21 @@ class VelvetEngine:
             return voice_src
 
     def preview_voice(self, voice: str, text: str = "Hi, this is a quick preview of my voice in Velvi.") -> tuple[np.ndarray, int]:
-        """Return (mono_float32_pcm, sample_rate) for previewing either a custom .wav or a built-in preset."""
-        if is_custom_wav_path(voice):
-            p = Path(voice).expanduser()
-            if not p.is_file():
-                raise FileNotFoundError(f"Voice file not found: {voice}")
-            audio, sr = sf.read(str(p), dtype="float32", always_2d=False)
-            if audio.ndim > 1:
-                audio = audio.mean(axis=1)
-            max_samples = int(sr * 6.0)
-            return np.ascontiguousarray(audio[:max_samples], dtype=np.float32), int(sr)
-
+        """Synthesize new speech for both presets and voice clips without switching the reader."""
         with self._lock:
             if self.tts is None:
                 raise RuntimeError("Engine is still loading.")
             prev_voice = self.voice_source
-            prev_trunc = is_custom_wav_path(prev_voice)
+            changed = voice != prev_voice
             try:
-                self.tts.use_voice(voice, truncate=False)
-                res = self.tts.generate([text], profile=False)
-                wave = res.waveforms[0]
-                arr = wave.detach().cpu().float().numpy() if hasattr(wave, "detach") else np.asarray(wave, dtype=np.float32)
-                return np.ascontiguousarray(arr, dtype=np.float32), self.sample_rate
+                if changed:
+                    self.tts.use_voice(voice, truncate=is_custom_wav_path(voice))
+                return self._synthesize_locked(text), self.sample_rate
             finally:
-                try:
-                    self.tts.use_voice(prev_voice, truncate=prev_trunc)
-                except Exception:
-                    pass
+                if changed:
+                    source, truncate = self._resolve_voice(prev_voice)
+                    self.tts.use_voice(source, truncate=truncate)
+                    self.voice_source = source
 
     def generate_prompt_voice(
         self,
@@ -472,14 +528,29 @@ class VelvetEngine:
         except Exception:
             return text
 
-    def synthesize_sentence(self, text: str) -> np.ndarray:
+    def synthesize_passage(self, lines: list[str], *, seed: int) -> tuple[np.ndarray, int] | None:
+        """Use the longest prefix that Velvet can speak in one model call."""
         with self._lock:
-            if self.tts is None:
-                raise RuntimeError("VelvetEngine is not loaded.")
-            res = self.tts.generate([text], profile=False)
-            wave = res.waveforms[0]
-            arr = wave.detach().cpu().float().numpy() if hasattr(wave, "detach") else np.asarray(wave, dtype=np.float32)
-            return np.ascontiguousarray(arr, dtype=np.float32)
+            split = getattr(self.tts, "_split", None)
+            if split is None:
+                return None
+            for count in range(len(lines), 1, -1):
+                text = " ".join(lines[:count])
+                if len(split(text)) == 1:
+                    return self._synthesize_locked(text, seed=seed), count
+        return None
+
+    def synthesize_sentence(self, text: str, *, seed: int = 101) -> np.ndarray:
+        with self._lock:
+            return self._synthesize_locked(text, seed=seed)
+
+    def _synthesize_locked(self, text: str, *, seed: int = 101) -> np.ndarray:
+        if self.tts is None:
+            raise RuntimeError("VelvetEngine is not loaded.")
+        res = self.tts.generate([text], profile=False, seed=seed)
+        wave = res.waveforms[0]
+        arr = wave.detach().cpu().float().numpy() if hasattr(wave, "detach") else np.asarray(wave, dtype=np.float32)
+        return np.ascontiguousarray(arr, dtype=np.float32)
 
     def close(self) -> None:
         with self._lock:

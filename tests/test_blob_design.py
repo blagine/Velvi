@@ -3,7 +3,7 @@
 import math
 
 import pytest
-from PySide6.QtCore import QPointF, Qt
+from PySide6.QtCore import QAbstractAnimation, QEvent, QPointF, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -30,9 +30,9 @@ def test_polished_palette_and_slanted_foot(blob):
     def pixel(dx, dy):
         return image.pixelColor(round((blob.TRACK_X + dx) * scale), round((blob.TRACK_BOT_Y + dy) * scale))
 
-    assert pixel(-4, 1).name() == "#59647c"
+    assert pixel(-4, 1).name() == "#414d6a"
     assert pixel(4, 1).alpha() == 0
-    assert pixel(4, -11).name() == "#59647c"
+    assert pixel(4, -11).name() == "#414d6a"
 
 
 def test_blob_and_bars_render_the_specified_colors(blob):
@@ -48,11 +48,291 @@ def test_blob_and_bars_render_the_specified_colors(blob):
 
     assert pixel(blob.BLOB_CX, blob.BLOB_CY) == "#005fa3"
     assert pixel(blob.BLOB_CX - 20, blob.BLOB_CY) == "#03a0f0"
-    assert pixel(blob.TRACK_X, 100) == "#657fe1"
+    assert pixel(blob.TRACK_X, 100) == "#979dff"
     for idx in (3, 4):
         rect = blob._slider_rect(idx)
-        assert pixel(rect.left() + 10, rect.center().y()) == "#657fe1"
+        assert pixel(rect.left() + 10, rect.center().y()) == "#979dff"
         assert pixel(rect.right() - 7, rect.center().y()) == pixel(blob.TRACK_X, 300)
+
+
+@pytest.mark.parametrize("expanded", [False, True])
+def test_playhead_and_progress_contrast(blob, expanded):
+    blob.set_expanded(expanded, instant=True)
+    blob._progress = 0.5
+    image = blob.grab().toImage()
+    curve = blob.scrubber_curve_points()
+
+    def sample(fraction):
+        offset = (len(curve) - 1) * fraction
+        start = int(offset)
+        point = curve[start] + (curve[start + 1] - curve[start]) * (offset - start)
+        return image.pixelColor((point * image.devicePixelRatio()).toPoint())
+
+    def luminance(color):
+        channels = [((v + .055) / 1.055) ** 2.4 for v in color.getRgbF()[:3]]
+        return sum(x * y for x, y in zip(channels, (.2126, .7152, .0722)))
+
+    assert (luminance(sample(.25)) + .05) / (luminance(sample(.75)) + .05) >= 3
+    assert sample(.5).name() == blob.HEAD.name()
+
+
+@pytest.mark.parametrize("elapsed,total,exact,expected", [
+    (1.9, 4, True, "00:01/00:04"),
+    (0, 0, False, "00:00/--:--"),
+    (65.2, 6100, False, "01:05/~101:40"),
+    (3.8, 3.8, True, "00:04/00:04"),
+])
+def test_timer_layout_in_both_modes(blob, elapsed, total, exact, expected):
+    from unittest.mock import Mock
+    from PySide6.QtGui import QFontMetricsF
+
+    blob._elapsed_s, blob._total_s, blob._is_exact = elapsed, total, exact
+    assert blob._timer_label() == expected
+    painter = Mock()
+    blob._paint_time(painter)
+    painter.translate.assert_called_once_with(blob.BLOB_CX, blob.BLOB_CY)
+    arc = painter.fillPath.call_args.args[0]
+    for i in range(101):
+        point = arc.pointAtPercent(i / 100)
+        assert point.y() < 0
+        assert blob.RING_R + 5 < math.hypot(*point.toTuple()) < blob.BLOB_CY - 8
+
+    blob.set_expanded(True, instant=True)
+    blob._paint_time(painter)
+    rect, alignment, label = painter.drawText.call_args.args
+    assert label == expected
+    assert rect.left() > blob.TRACK_X and rect.right() <= blob.width()
+    assert QFontMetricsF(painter.setFont.call_args.args[0]).horizontalAdvance(label) <= rect.width()
+
+
+def test_seek_preview_keeps_total_and_restores_playback_timer(blob):
+    blob._elapsed_s = 1.5
+    blob._total_s = 4
+    assert blob._timer_label(.75) == "00:03/00:04"
+    assert blob._timer_label() == "00:01/00:04"
+
+
+def test_hover_click_and_reset(blob):
+    center = QPointF(blob.BLOB_CX, blob.BLOB_CY)
+    blob._update_hover_state(center)
+    blob.tick(.04, center + blob.pos())
+    assert 0 < blob._face_hover < 1
+    QTest.mouseClick(blob, Qt.LeftButton, pos=center.toPoint())
+    assert blob._expanded and blob._face_press and blob._rebound
+    assert blob.SETTINGS_R > blob.DISMISS_R
+    blob.set_expanded(False, instant=True)
+    assert blob._face_hover == blob._face_press == blob._rebound == 0
+
+
+@pytest.fixture
+def player(blob):
+    blob.setAttribute(Qt.WA_DontShowOnScreen)
+    blob._hint.setAttribute(Qt.WA_DontShowOnScreen)
+    blob.set_expanded(True, instant=True)
+    blob._state = "playing"
+    blob.show()
+    return blob
+
+
+def test_player_labels_without_native_tooltip_events(player):
+    player.set_trigger_labels("MB5", "F9")
+    pause = player.button_center(0)[0]
+    cursor = pause + player.pos()
+    hint = player._hint
+    player._update_hover_state(pause)
+    player.tick(.30, cursor)
+    assert not hint.isVisible()
+    player._update_hover_state(pause + QPointF(1, 1))
+    player.tick(.39, cursor)
+    assert not hint.isVisible()
+    player.tick(.01, cursor)
+    assert hint.isVisible() and hint.title.text() == "Pause reading"
+    assert hint.shortcut.isVisible() and hint.shortcut.text() == "F9"
+    assert hint.windowFlags() & Qt.WindowTransparentForInput
+    assert hint.testAttribute(Qt.WA_ShowWithoutActivating)
+    assert hint.grab().toImage().pixelColor(9, 9).alpha() == 255
+    player._state = "paused"
+    player.tick(.02, cursor)
+    assert hint.title.text() == "Resume reading"
+    player._state = "finished"
+    player.tick(.02, cursor)
+    assert hint.title.text() == "Replay from start"
+    QTest.mouseClick(player, Qt.LeftButton, pos=pause.toPoint())
+    assert not hint.isVisible()
+    player.tick(.4, cursor)
+    assert not hint.isVisible()
+    player.tick(.30, cursor)
+    assert hint.isVisible()
+    QApplication.sendEvent(player, QEvent(QEvent.Leave))
+    player.tick(2, cursor)
+    assert not hint.isVisible()
+
+
+def test_busy_eye_hint_tracks_status_after_700_ms(player):
+    center = QPointF(player.BLOB_CX, player.BLOB_CY)
+    player.set_expanded(False, instant=True)
+    player._state = "preparing"
+    player._update_hover_state(center)
+    player.tick(.699, center + player.pos())
+    assert not player._hint.isVisible()
+    player.tick(.001, center + player.pos())
+    assert player._hint.isVisible() and player._hint.title.text() == "Preparing speech…"
+    player._state = "buffering"
+    player.tick(.016, center + player.pos())
+    assert player._hint.title.text() == "Buffering…"
+    player._state = "playing"
+    player.tick(.016, center + player.pos())
+    assert player._hint.title.text() == "Expand player"
+
+
+def test_spinner_changes_length_without_moving_the_outer_ring(player):
+    player._state = "preparing"
+    player.set_expanded(False, instant=True)
+    def ink_at(t):
+        player._last_tick = t
+        image = player.grab().toImage()
+        scale = image.devicePixelRatio()
+        count = 0
+        for x in range(-18, 19):
+            for y in range(-18, 19):
+                color = image.pixelColor(round((player.BLOB_CX+x)*scale), round((player.BLOB_CY+y)*scale))
+                count += color.green() < 115
+        edge = image.pixelColor(round((player.BLOB_CX + player.RING_R)*scale), round(player.BLOB_CY*scale))
+        assert edge == player.TRACK
+        return count
+    short = ink_at(0)
+    assert ink_at(.5) > short * 1.35
+    assert ink_at(1) == short
+
+
+def test_player_labels_switch_and_fit_at_screen_edge(player):
+    geo = player.screen().availableGeometry()
+    player.clamp_to_screen((geo.left() - 200, geo.top()))
+    hint = player._hint
+    for index, title in enumerate(("Pause reading", "Word highlighting", "Auto-scroll on",
+                                   "Volume  90%", "Reading speed  1x")):
+        point = player.button_center(index)[0]
+        player._update_hover_state(point)
+        assert not hint.isVisible()
+        player.tick(2, point + player.pos())
+        assert hint.isVisible() and hint.title.text() == title
+        assert geo.contains(hint.geometry())
+        assert hint.x() > player.x() + player.TRACK_X
+    player.set_expanded(False, instant=True)
+    assert not hint.isVisible()
+    face = QPointF(player.BLOB_CX, player.BLOB_CY)
+    player._update_hover_state(face)
+    player.tick(2, face + player.pos())
+    assert hint.isVisible() and hint.title.text() == "Expand player"
+    player.hide()
+    assert not hint.isVisible()
+
+
+def test_slider_hint_stays_clear_and_hides_on_drag(player):
+    geo = player.screen().availableGeometry()
+    player.clamp_to_screen((geo.right() - player.width() - 20, geo.top() + 20))
+    button = player.button_center(3)[0]
+    player._update_hover_state(button)
+    player.tick(2, button + player.pos())
+    slider = player._slider_rect(3)
+    point = slider.center()
+    player._update_hover_state(point)
+    assert player._hint.isVisible()
+    assert player._hint.geometry().right() < player.x() + slider.left()
+    QTest.mousePress(player, Qt.LeftButton, pos=point.toPoint())
+    player.tick(2, point + player.pos())
+    assert not player._hint.isVisible()
+    QTest.mouseRelease(player, Qt.LeftButton, pos=point.toPoint())
+
+
+@pytest.mark.parametrize("expanded", [False, True])
+def test_dismiss_tucks_away_and_ignores_clicks(player, expanded):
+    player.set_expanded(expanded, instant=True)
+    clicks = []
+    player.play_pause_clicked.connect(lambda: clicks.append(True))
+    player.dismiss()
+    anim = player._exit_motion
+    anim.setCurrentTime(70)
+    if expanded:
+        assert 0 < player._morph_t < 1
+    QTest.mouseClick(player, Qt.LeftButton, pos=player.button_center(0)[0].toPoint())
+    assert not clicks
+    anim.setCurrentTime(anim.duration() - 180)
+    assert player.isVisible() and player._morph_t == 0 and 0 < player._exit_t < 1
+    assert not player.grab().isNull()
+    anim.setCurrentTime(anim.duration())
+    assert not player.isVisible() and not player._hint.isVisible()
+    assert not player.testAttribute(Qt.WA_TransparentForMouseEvents)
+
+
+def test_restart_during_dismiss_cancels_pending_hide(player):
+    player.dismiss()
+    player._exit_motion.setCurrentTime(410)
+    player.set_expanded(False, instant=True)
+    player.show()
+    assert player._exit_motion.state() == QAbstractAnimation.State.Stopped
+    assert player._exit_t == 0 and not player.testAttribute(Qt.WA_TransparentForMouseEvents)
+    QTest.mouseClick(player, Qt.LeftButton, pos=QPointF(player.BLOB_CX, player.BLOB_CY).toPoint())
+    assert player.expanded and player.isVisible()
+
+
+def test_popup_follows_start_sound_clock_without_advancing_the_text(player, monkeypatch):
+    import numpy as np
+    from types import SimpleNamespace
+    import velvi.audio_player as audio
+    import velvi.ui.blob_widget as ui
+    from velvi.text_segments import segment_text
+
+    now = [100.0]
+    clock = SimpleNamespace(monotonic=lambda: now[0])
+    monkeypatch.setattr(audio, "time", clock)
+    monkeypatch.setattr(ui, "time", clock)
+    cues = audio.EarconPlayer()
+    reader = audio.SegmentAudioPlayer()
+    monkeypatch.setattr(reader, "_ensure_stream", lambda: None)
+    try:
+        reader.start_session(segment_text("Ready."), 1, start_cue=cues.start_pcm)
+        player.set_expanded(False, instant=True)
+        player.popup(cues.pop_times)
+        dac = SimpleNamespace(outputBufferDacTime=1.08, currentTime=1.)
+        out = np.zeros((1024, 1), np.float32)
+        reader._audio_callback(out, len(out), dac, None)
+        np.testing.assert_array_equal(out[:, 0], cues.start_pcm[:1024])
+        assert reader.cue_start == pytest.approx(100.08)
+        assert reader.get_timeline()["elapsed_s"] == 0
+        assert reader.get_visualizer_frame()[0] == 0
+        center = QPointF(player.BLOB_CX, player.BLOB_CY)
+        def sample(ms, dx):
+            now[0] = reader.cue_start + ms / 1000
+            player.tick(.016, center + player.pos(), cue_start=reader.cue_start)
+            image = player.grab().toImage()
+            point = (center + QPointF(dx, 0)) * image.devicePixelRatio()
+            return image.pixelColor(point.toPoint()).alpha()
+        assert sample(-20, 0) == 0
+        assert sample(65, 12) == 255
+        assert sample(65, 32) == 0
+        assert sample(170, 35) > 100
+        assert sample(390, 32) > 100 and player._pop_times is None
+        player.popup(cues.pop_times)
+        player.set_expanded(True)
+        assert player._pop_times is None
+    finally:
+        reader.close()
+
+
+@pytest.mark.parametrize("state", ["preparing", "loading", "buffering"])
+def test_loading_eye_centers_then_resumes_following(blob, state):
+    center = QPointF(blob.BLOB_CX, blob.BLOB_CY) + blob.pos()
+    blob.tick(.3, center + QPointF(220, 0))
+    before = blob._eye_offset.x()
+    blob._state = state
+    blob.tick(.04, center + QPointF(-220, 220))
+    assert 0 < blob._eye_offset.x() < before and blob._eye_offset.y() == 0
+    blob.tick(.5, center + QPointF(0, 220))
+    assert blob._eye_offset.isNull()
+    blob._state = "playing"
+    blob.tick(.04, center + QPointF(-220, 0))
+    assert -before < blob._eye_offset.x() < 0
 
 
 def test_eye_follows_cursor_and_deforms_with_speech(blob):
