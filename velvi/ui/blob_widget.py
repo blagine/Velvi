@@ -77,6 +77,7 @@ class BlobWidget(QWidget):
 
     play_pause_clicked = Signal()
     dismiss_clicked = Signal()
+    settings_clicked = Signal()
     highlight_cycle_clicked = Signal()
     auto_scroll_toggled = Signal()
     mute_toggled = Signal()
@@ -95,6 +96,9 @@ class BlobWidget(QWidget):
     DISMISS_CX = 181.0
     DISMISS_CY = 38.0
     DISMISS_R = 10.5
+    SETTINGS_CX = 176.0
+    SETTINGS_CY = 66.0
+    SETTINGS_R = 10.5
     BTN_R = 20.5
     BTN_START_Y = 120.0
     BTN_STEP_Y = 52.0  # 5 buttons: 120, 172, 224, 276, 328
@@ -143,7 +147,10 @@ class BlobWidget(QWidget):
         self._spd_hover_deadline = 0.0
         self._hovered_btn: int | None = None
         self._hovered_dismiss = False
+        self._hovered_settings = False
         self._hovered_blob = False
+        self._read_label = "Mouse 6"
+        self._pause_label = "Mouse 5"
         self._scrubber_hover_u: float | None = None
 
         # Drag / scrub interaction state
@@ -182,6 +189,10 @@ class BlobWidget(QWidget):
     @property
     def expanded(self) -> bool:
         return self._expanded
+
+    def set_trigger_labels(self, read_label: str, pause_label: str) -> None:
+        self._read_label = read_label
+        self._pause_label = pause_label
 
     def set_expanded(self, expanded: bool, instant: bool = False) -> None:
         self._expanded = bool(expanded)
@@ -425,6 +436,9 @@ class BlobWidget(QWidget):
         dismiss_dist = math.hypot(pos.x() - self.DISMISS_CX, pos.y() - self.DISMISS_CY)
         self._hovered_dismiss = self._morph_t > 0.55 and dismiss_dist <= self.DISMISS_R + 4.0
 
+        settings_dist = math.hypot(pos.x() - self.SETTINGS_CX, pos.y() - self.SETTINGS_CY)
+        self._hovered_settings = self._morph_t > 0.55 and settings_dist <= self.SETTINGS_R + 4.0
+
         self._hovered_btn = None
         if self._morph_t > 0.55:
             for i in range(5):
@@ -450,11 +464,14 @@ class BlobWidget(QWidget):
             self.setToolTip(f"Seek to {format_mmss(self._scrubber_hover_u * self._total_s)}")
         elif self._hovered_dismiss:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.setToolTip("Stop & dismiss (F6)")
+            self.setToolTip(f"Stop & dismiss ({self._read_label})")
+        elif self._hovered_settings:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.setToolTip("Velvi Settings (voices, cloning, triggers)")
         elif self._hovered_btn is not None:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
             tips = {
-                0: "Play / Pause (F5)",
+                0: f"Play / Pause ({self._pause_label})",
                 1: f"Highlight: {self._highlight_mode.title()} (click to cycle)",
                 2: f"Auto-scroll: {'On' if self._auto_scroll else 'Off'}",
                 3: f"Volume: {'Muted' if self._muted else f'{int(round(self._volume * 100))}%'} (click to mute, hover to slide)",
@@ -476,9 +493,12 @@ class BlobWidget(QWidget):
         pos = event.position()
         self._update_hover_state(pos)
 
-        # 1. Dismiss button
+        # 1. Dismiss & Settings companion buttons
         if self._hovered_dismiss:
             self.dismiss_clicked.emit()
+            return
+        if self._hovered_settings:
+            self.settings_clicked.emit()
             return
 
         # 2. Volume / Speed horizontal sliders (if open)
@@ -577,6 +597,7 @@ class BlobWidget(QWidget):
     def leaveEvent(self, _event) -> None:
         self._hovered_blob = False
         self._hovered_dismiss = False
+        self._hovered_settings = False
         self._hovered_btn = None
         self._scrubber_hover_u = None
         self.update()
@@ -655,10 +676,11 @@ class BlobWidget(QWidget):
             spd_frac = (self._speed - 0.5) / 2.0
             self._paint_slider(p, 4, self._spd_hover_t, spd_frac, _format_speed(self._speed))
 
-        # 6. Dismiss (x) button beside expanded blob
+        # 6. Dismiss (x) and Settings (gear) companion buttons beside expanded blob
         if self._morph_t > 0.25:
             da = max(0.0, min(1.0, (self._morph_t - 0.25) / 0.55))
             self._paint_dismiss(p, da)
+            self._paint_settings_btn(p, da)
 
         # 7. Main blue blob + inner eye-tracking audio visualizer creature
         self._paint_blob(p)
@@ -824,6 +846,41 @@ class BlobWidget(QWidget):
         d = r * 0.42
         p.drawLine(QPointF(cx - d, cy - d), QPointF(cx + d, cy + d))
         p.drawLine(QPointF(cx + d, cy - d), QPointF(cx - d, cy + d))
+
+    def _paint_settings_btn(self, p: QPainter, alpha: float) -> None:
+        cx, cy = self.SETTINGS_CX, self.SETTINGS_CY
+        r = self.SETTINGS_R * (0.6 + 0.4 * alpha)
+        p.setPen(Qt.PenStyle.NoPen)
+        bg = (
+            QColor(110, 122, 136, int(232 * alpha))
+            if not self._hovered_settings
+            else QColor(36, 152, 240, int(248 * alpha))
+        )
+        p.setBrush(bg)
+        p.drawEllipse(QPointF(cx, cy), r, r)
+
+        # Crisp 6-tooth vector gear icon
+        ink = QColor(24, 30, 38, int(240 * alpha)) if not self._hovered_settings else QColor(255, 255, 255, int(250 * alpha))
+        outer_r = r * 0.62
+        inner_r = r * 0.44
+        gear = QPainterPath()
+        teeth = 6
+        for i in range(teeth * 2):
+            ang = math.radians(i * (360.0 / (teeth * 2)) - 15.0)
+            rad = outer_r if i % 2 == 0 else inner_r
+            pt = QPointF(cx + rad * math.cos(ang), cy + rad * math.sin(ang))
+            if i == 0:
+                gear.moveTo(pt)
+            else:
+                gear.lineTo(pt)
+        gear.closeSubpath()
+        p.setBrush(ink)
+        p.setPen(QPen(ink, 1.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.drawPath(gear)
+        # Center hole
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bg)
+        p.drawEllipse(QPointF(cx, cy), r * 0.22, r * 0.22)
 
     def _paint_control_button(self, p: QPainter, idx: int) -> None:
         center, r, alpha = self.button_center(idx)

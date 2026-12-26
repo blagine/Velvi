@@ -1,4 +1,4 @@
-"""Configuration, locked engine specs, path discovery, and atomic settings persistence."""
+"""Configuration, locked engine specs, trigger labels, path discovery, and atomic settings persistence."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import tempfile
 
-# Locked-in VelvetVoice engine specifications
+# Default VelvetVoice engine specifications
 SAMPLE_RATE = 48000
 FLOW_GAIN = 0.9
 CPU_THREADS = 3
@@ -18,9 +18,14 @@ CODEC = "48k"
 NORMALIZER_CTX = 1024
 DEFAULT_VOICE = "anna"
 
+DEFAULT_READ_TRIGGER = "mouse:xbutton2"
+DEFAULT_PAUSE_TRIGGER = "mouse:xbutton1"
+
 HF_REPO_ID = "YatharthS/VelvetVoice"
 BUNDLE_REL_PATH = Path("tts_backbone") / "velvet_small.pt"
 NORMALIZER_REL_PATH = Path("text_normalizer") / "text_normalizer.gguf"
+VOICE_GEN_REFS_REL_PATH = Path("voice_generator") / "references.pt"
+VOICE_GEN_TRANSFORMS_REL_PATH = Path("voice_generator") / "transforms.pt"
 
 # Repository / package roots
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -53,7 +58,95 @@ FALLBACK_PRESETS = [
 ]
 
 VALID_HIGHLIGHT_MODES = ("word", "sentence", "off")
-VALID_MOUSE_TRIGGERS = ("none", "xbutton1", "xbutton2")
+VALID_SWALLOW_MODES = ("when_active", "always", "never")
+VALID_CODECS = ("48k", "24k")
+
+_VK_NAMES: dict[int, str] = {
+    0x08: "Backspace",
+    0x09: "Tab",
+    0x0D: "Enter",
+    0x13: "Pause",
+    0x14: "CapsLock",
+    0x1B: "Esc",
+    0x20: "Space",
+    0x21: "PageUp",
+    0x22: "PageDown",
+    0x23: "End",
+    0x24: "Home",
+    0x25: "Left",
+    0x26: "Up",
+    0x27: "Right",
+    0x28: "Down",
+    0x2D: "Insert",
+    0x2E: "Delete",
+    0xBA: ";",
+    0xBB: "=",
+    0xBC: ",",
+    0xBD: "-",
+    0xBE: ".",
+    0xBF: "/",
+    0xC0: "`",
+    0xDB: "[",
+    0xDC: "\\",
+    0xDD: "]",
+    0xDE: "'",
+}
+for _i in range(1, 25):
+    _VK_NAMES[0x6F + _i] = f"F{_i}"
+for _c in range(ord("A"), ord("Z") + 1):
+    _VK_NAMES[_c] = chr(_c)
+for _c in range(ord("0"), ord("9") + 1):
+    _VK_NAMES[_c] = chr(_c)
+
+
+def format_trigger_label(binding: str, short: bool = False) -> str:
+    """Human-readable label for a mouse or keyboard trigger binding string."""
+    b = (binding or "").strip().lower()
+    if b == "mouse:xbutton1":
+        return "Mouse 5" if short else "Mouse Side 1 (Btn 5 / Back)"
+    if b == "mouse:xbutton2":
+        return "Mouse 6" if short else "Mouse Side 2 (Btn 6 / Forward)"
+    if b == "mouse:middle":
+        return "Middle Click" if short else "Mouse Middle Button"
+    if b.startswith("mouse:xbutton:"):
+        num = b.split(":", 2)[2]
+        return f"Mouse X{num}" if short else f"Mouse XButton {num}"
+    if b.startswith("key:"):
+        raw = b.split(":", 1)[1]
+        try:
+            vk = int(raw, 0)
+            name = _VK_NAMES.get(vk, f"Key 0x{vk:02X}")
+            return name
+        except ValueError:
+            return raw.upper()
+    if not b or b == "none":
+        return "Unbound"
+    return binding
+
+
+def is_valid_trigger(binding: str) -> bool:
+    b = (binding or "").strip().lower()
+    if b in ("mouse:xbutton1", "mouse:xbutton2", "mouse:middle", "none"):
+        return True
+    if b.startswith("mouse:xbutton:"):
+        try:
+            return int(b.split(":", 2)[2]) >= 1
+        except ValueError:
+            return False
+    if b.startswith("key:"):
+        try:
+            vk = int(b.split(":", 1)[1], 0)
+            return 1 <= vk <= 254
+        except ValueError:
+            return False
+    return False
+
+
+def resolve_voices_dir() -> Path:
+    """Directory where user-imported, mic-recorded, and prompt-generated .wav clones are stored."""
+    voices_dir = APP_DATA_DIR / "voices"
+    voices_dir.mkdir(parents=True, exist_ok=True)
+    return voices_dir
 
 
 def resolve_models_dir() -> Path:
@@ -108,8 +201,13 @@ class ReaderSettings:
     highlight_mode: str = "word"
     auto_scroll: bool = True
     earcons_enabled: bool = True
-    swallow_f6_when_active: bool = True
-    mouse_trigger: str = "none"
+    read_trigger: str = DEFAULT_READ_TRIGGER
+    pause_trigger: str = DEFAULT_PAUSE_TRIGGER
+    read_swallow_mode: str = "when_active"
+    reader_font_size: int = 12
+    flow_gain: float = FLOW_GAIN
+    cpu_threads: int = CPU_THREADS
+    codec: str = CODEC
     dismiss_on_finish: bool = False
     start_with_windows: bool = True
     blob_pos: list[int] | None = None
@@ -123,9 +221,23 @@ class ReaderSettings:
             self.highlight_mode = "word"
         self.auto_scroll = bool(self.auto_scroll)
         self.earcons_enabled = bool(self.earcons_enabled)
-        self.swallow_f6_when_active = bool(self.swallow_f6_when_active)
-        if self.mouse_trigger not in VALID_MOUSE_TRIGGERS:
-            self.mouse_trigger = "none"
+        if not is_valid_trigger(self.read_trigger):
+            self.read_trigger = DEFAULT_READ_TRIGGER
+        if not is_valid_trigger(self.pause_trigger):
+            self.pause_trigger = DEFAULT_PAUSE_TRIGGER
+        if self.read_swallow_mode not in VALID_SWALLOW_MODES:
+            self.read_swallow_mode = "when_active"
+        try:
+            self.reader_font_size = max(10, min(20, int(self.reader_font_size)))
+        except (TypeError, ValueError):
+            self.reader_font_size = 12
+        self.flow_gain = round(clamp_float(self.flow_gain, 0.5, 1.5, FLOW_GAIN), 2)
+        try:
+            self.cpu_threads = max(1, min(8, int(self.cpu_threads)))
+        except (TypeError, ValueError):
+            self.cpu_threads = CPU_THREADS
+        if self.codec not in VALID_CODECS:
+            self.codec = CODEC
         self.dismiss_on_finish = bool(self.dismiss_on_finish)
         self.start_with_windows = bool(self.start_with_windows)
         if not isinstance(self.voice, str) or not self.voice.strip():
@@ -148,13 +260,20 @@ class ReaderSettings:
 
 
 def load_settings(path: Path = SETTINGS_PATH) -> ReaderSettings:
-    """Load settings from JSON, falling back safely to defaults on missing/corrupt files."""
+    """Load settings from JSON, migrating legacy v1.0 keys cleanly."""
     if not path.is_file():
         return ReaderSettings()
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             return ReaderSettings()
+
+        # Migrate legacy v1.0 trigger keys if present
+        if "read_swallow_mode" not in raw and "swallow_f6_when_active" in raw:
+            raw["read_swallow_mode"] = "when_active" if raw["swallow_f6_when_active"] else "never"
+        if "read_trigger" not in raw and raw.get("mouse_trigger") in ("xbutton1", "xbutton2"):
+            raw["read_trigger"] = f"mouse:{raw['mouse_trigger']}"
+
         valid_keys = set(ReaderSettings.__dataclass_fields__.keys())
         filtered = {k: v for k, v in raw.items() if k in valid_keys}
         return ReaderSettings(**filtered).sanitize()

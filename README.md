@@ -4,7 +4,7 @@
 
 ### Open-Source Local Speechify Alternative for Windows — 48 kHz Neural Read-Aloud
 
-**Highlight any text anywhere. Press `F6`. Hear it immediately.**  
+**Highlight any text anywhere. Press `Mouse Button 6`. Hear it immediately.**  
 Zero cloud costs. Zero subscriptions. 100% local on your machine.
 
 <p>
@@ -44,7 +44,8 @@ No copy-pasting into browser tabs. No Electron bloat. No monthly subscription. J
   5. **Playback Speed** *(click presets, hover to slide `0.5×–2.5×`, pitch-preserving via Pedalboard)*
 - **Click-to-Seek Reader Overlay** — Frosted dark follow-along panel with crisp word or sentence highlighting, hover target confirmation, and instant click-to-jump without waiting for earlier sentences to finish. Manual scrolling immediately pauses auto-scroll so it never fights you.
 - **Universal Selected-Text Capture** — Uses **Windows UI Automation** first (zero clipboard flicker), with a safe `Ctrl+C` fallback that backs up and restores your clipboard and never reads stale clipboard contents.
-- **Built for Wispr Flow Users** — Press **`F5`** to pause/resume Velvi while passing the keypress straight through untouched to Wispr Flow for seamless dictation. Press **`F6`** while idle to read, or while speaking to stop and dismiss immediately.
+- **Built for Wispr Flow Users** — Press **`Mouse Button 5`** *(side Back / XButton1)* to pause/resume Velvi while passing the press straight through untouched to Wispr Flow for seamless dictation. Press **`Mouse Button 6`** *(side Forward / XButton2)* while idle to read, or while speaking to stop and dismiss immediately. Every trigger can be rebound live to any mouse button or keyboard key in Settings!
+- **4-Tab Settings Studio** — Accessible right from the **`⚙` gear button** on the expanded blob or the tray icon: manage/preview voices, import `.wav/.flac/.ogg` clones, **record your own voice via microphone**, **generate new AI voices from text prompts**, bind live mouse/keyboard triggers, tune font size, and tweak engine parameters.
 - **Fast Local Hybrid Engine** — Runs **VelvetTTS (`small`, 48 kHz + LavaSR)** on 3 CPU threads alongside a GPU-accelerated neural text normalizer (with automatic CPU fallback for non-NVIDIA laptops).
 - **Custom Voice Cloning** — Use built-in preset voices or drop in any clean 3+ second `.wav` recording right from Settings.
 - **Quiet Windows Startup** — Launches silently to the system tray on sign-in with near-zero idle CPU usage.
@@ -74,15 +75,15 @@ The installer automatically:
 
 ## Controls
 
-| Action | Trigger |
+| Action | Default Trigger |
 | :--- | :--- |
-| Capture selection & start reading / Stop & dismiss | **`F6`** *(optional Mouse Button 4/5 in Settings)* |
-| Pause / Resume *(passes through to Wispr Flow)* | **`F5`** |
+| Capture selection & start reading / Stop & dismiss | **`Mouse Button 6`** *(Side Forward / XButton2 — rebindable live)* |
+| Pause / Resume *(passes through to Wispr Flow)* | **`Mouse Button 5`** *(Side Back / XButton1 — rebindable live)* |
 | Expand / Collapse control stack | Left-click blob *(drag to reposition)* |
+| Open Settings Studio (voices, cloning, triggers) | **`⚙` gear button** on expanded blob or right-click tray icon |
 | Seek to any word | Click any word in the reader overlay |
 | Scrub timeline | Click or drag the vertical playhead |
 | Volume & Speed sliders | Hover over the Volume or Speed circle |
-| Settings, Voices, Reload, Quit | Right-click the blue **Velvi** system tray icon |
 
 ---
 
@@ -113,7 +114,7 @@ Velvi skips the heavy voice-generation embeddings model and uses a hybrid stream
 
 ## Troubleshooting & FAQ
 
-- **Nothing happens when I press `F6`?** Make sure text is actively highlighted and check the Velvi tray tooltip (`Ready`). Some apps (like PDFs or terminals) rely on the automatic `Ctrl+C` fallback—ensure `Shift`/`Alt` aren't held down.
+- **Nothing happens when I press `Mouse Button 6`?** Make sure text is actively highlighted and check the Velvi tray tooltip (`Ready`). If your mouse software remaps side buttons to custom keys, open **Settings Studio → Controls & Triggers → Record…** and press your button directly to bind it!
 - **First launch seems slow?** On first run, Velvi downloads the ~490 MB VelvetVoice model weights once. Subsequent launches load in ~3 seconds.
 - **Does Velvi send my text anywhere?** Never. After the one-time model download, **100% of text normalization and speech synthesis runs offline on your PC**.
 - **Where are logs & settings stored?** In `settings.json` and `velvi.log` inside your install folder (or `%LOCALAPPDATA%\Velvi`).

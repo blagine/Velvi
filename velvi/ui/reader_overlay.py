@@ -70,6 +70,14 @@ class WordFlowWidget(QWidget):
         self._relayout(max(240, self.width()))
         self.update()
 
+    def set_font_size(self, pt: int) -> None:
+        clamped = max(10, min(20, int(pt)))
+        if self._font.pointSize() == clamped:
+            return
+        self._font.setPointSize(clamped)
+        self._relayout(max(240, self.width()))
+        self.update()
+
     def set_highlight_state(self, mode: str, seg_idx: int, word_idx: int) -> None:
         changed = (
             mode != self._highlight_mode
@@ -422,6 +430,9 @@ class ReaderOverlayWidget(QWidget):
         self._back_btn.hide()
         self._flow.set_segments(segments)
         self._set_scroll_value(0)
+
+    def set_font_size(self, pt: int) -> None:
+        self._flow.set_font_size(pt)
 
     def set_status(self, state: str, error_text: str = "") -> None:
         labels = {

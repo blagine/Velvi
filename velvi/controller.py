@@ -9,7 +9,7 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import QApplication
 
 from .audio_player import EarconPlayer, SegmentAudioPlayer
-from .config import ReaderSettings, load_settings, save_settings
+from .config import ReaderSettings, format_trigger_label, load_settings, save_settings
 from .startup import set_startup_enabled
 from .text_capture import capture_selected_text
 from .text_segments import segment_text
@@ -24,16 +24,16 @@ log = logging.getLogger("velvi.controller")
 
 _SAMPLE_TEXT = (
     "Welcome to Velvi. Highlight any text in your browser, code editor, or PDF viewer, "
-    "and press F6 to hear it read aloud at forty-eight kilohertz with LavaSR enhancement. "
-    "Press F5 anytime to pause and resume seamlessly while dictating."
+    "and press your read trigger to hear it aloud at forty-eight kilohertz with LavaSR enhancement. "
+    "Press your pause trigger anytime to pause and resume seamlessly while dictating."
 )
 
 
 class ReaderController(QObject):
     """Coordinates all Velvi subsystems safely onto the Qt main thread."""
 
-    _sig_f5 = Signal()
-    _sig_f6 = Signal()
+    _sig_pause_toggle = Signal()
+    _sig_read_trigger = Signal()
     _sig_engine_status = Signal(str, str)  # (icon_state, message)
     _sig_captured_text = Signal(str)
     _sig_synth_error = Signal(int, str)
@@ -43,7 +43,6 @@ class ReaderController(QObject):
         super().__init__(parent)
         self.app = app
         self.settings: ReaderSettings = load_settings()
-        # Sync Windows startup registry entry with saved setting
         try:
             set_startup_enabled(self.settings.start_with_windows)
         except Exception as exc:
@@ -67,24 +66,30 @@ class ReaderController(QObject):
 
         # UI Widgets
         self.blob = BlobWidget()
+        self.blob.set_trigger_labels(
+            format_trigger_label(self.settings.read_trigger, short=True),
+            format_trigger_label(self.settings.pause_trigger, short=True),
+        )
         self.overlay = ReaderOverlayWidget()
+        self.overlay.set_font_size(self.settings.reader_font_size)
         self.tray = ReaderTray(
             highlight_mode=self.settings.highlight_mode,
             auto_scroll=self.settings.auto_scroll,
             start_with_windows=self.settings.start_with_windows,
         )
 
-        # Connect internal signals
-        self._sig_f5.connect(self._handle_f5)
-        self._sig_f6.connect(self._handle_f6)
+        # Internal signals
+        self._sig_pause_toggle.connect(self._handle_pause_toggle)
+        self._sig_read_trigger.connect(self._handle_read_trigger)
         self._sig_engine_status.connect(self.tray.set_status)
         self._sig_captured_text.connect(self._on_text_captured)
         self._sig_synth_error.connect(self._on_synth_error)
         self._sig_playback_finished.connect(self._on_playback_finished)
 
-        # Connect Blob signals
+        # Blob signals
         self.blob.play_pause_clicked.connect(self._toggle_pause)
         self.blob.dismiss_clicked.connect(lambda: self.stop_reading(play_earcon=True))
+        self.blob.settings_clicked.connect(self._open_settings)
         self.blob.highlight_cycle_clicked.connect(self._cycle_highlight_mode)
         self.blob.auto_scroll_toggled.connect(self._toggle_auto_scroll)
         self.blob.mute_toggled.connect(self._toggle_mute)
@@ -93,12 +98,12 @@ class ReaderController(QObject):
         self.blob.seek_requested.connect(self.player.seek_to_fraction)
         self.blob.position_committed.connect(self._save_blob_pos)
 
-        # Connect Overlay signals
+        # Overlay signals
         self.overlay.word_clicked.connect(self._on_word_clicked)
         self.overlay.hide_requested.connect(lambda: self._set_highlight_mode("off"))
         self.overlay.geometry_committed.connect(self._save_reader_rect)
 
-        # Connect Tray signals
+        # Tray signals
         self.tray.open_settings_requested.connect(self._open_settings)
         self.tray.highlight_mode_selected.connect(self._set_highlight_mode)
         self.tray.auto_scroll_toggled.connect(self._set_auto_scroll)
@@ -107,24 +112,36 @@ class ReaderController(QObject):
         self.tray.reload_engine_requested.connect(self._preload_engine_async)
         self.tray.quit_requested.connect(self.shutdown)
 
-        # 60 fps UI timer (ONLY runs when reading UI is visible -> 0% CPU when idle!)
+        # 60 fps UI timer (ONLY active while reading UI is open -> 0% CPU when idle!)
         self._ui_timer = QTimer(self)
         self._ui_timer.setInterval(16)
         self._ui_timer.timeout.connect(self._on_ui_tick)
 
-        # Global Win32 hooks
+        # Global Win32 hooks (Mouse 6 = Read/Stop, Mouse 5 = Pause/Resume by default)
         self.hooks = GlobalInputHook(
-            on_f5_pause_toggle=lambda: self._sig_f5.emit(),
-            on_f6_trigger=lambda: self._sig_f6.emit(),
+            on_pause_toggle=lambda: self._sig_pause_toggle.emit(),
+            on_read_trigger=lambda: self._sig_read_trigger.emit(),
             is_active_fn=lambda: self._ui_active,
-            swallow_f6_when_active=self.settings.swallow_f6_when_active,
-            mouse_trigger=self.settings.mouse_trigger,
+            read_trigger=self.settings.read_trigger,
+            pause_trigger=self.settings.pause_trigger,
+            read_swallow_mode=self.settings.read_swallow_mode,
         )
+
+    def _ready_status_text(self) -> str:
+        norm_lbl = "GPU" if self.engine.normalizer_is_gpu else "CPU"
+        r_lbl = format_trigger_label(self.settings.read_trigger, short=True)
+        p_lbl = format_trigger_label(self.settings.pause_trigger, short=True)
+        return f"Ready ({r_lbl} read · {p_lbl} pause · Norm {norm_lbl})"
 
     def start(self) -> None:
         self.tray.show()
         self.hooks.start()
-        log.info("Hooks active | Tray active")
+        log.info(
+            "Hooks active (read=%s, pause=%s, swallow=%s) | Tray active",
+            self.settings.read_trigger,
+            self.settings.pause_trigger,
+            self.settings.read_swallow_mode,
+        )
         self._preload_engine_async()
 
     def _preload_engine_async(self) -> None:
@@ -133,10 +150,12 @@ class ReaderController(QObject):
                 self._sig_engine_status.emit("loading", "Loading VelvetVoice…")
                 self.engine.load(
                     voice=self.settings.voice,
+                    flow_gain=self.settings.flow_gain,
+                    cpu_threads=self.settings.cpu_threads,
+                    codec=self.settings.codec,
                     on_status=lambda msg: self._sig_engine_status.emit("loading", msg),
                 )
-                norm_lbl = "GPU" if self.engine.normalizer_is_gpu else "CPU"
-                self._sig_engine_status.emit("idle", f"Ready (F6 read · F5 pause · Norm {norm_lbl})")
+                self._sig_engine_status.emit("idle", self._ready_status_text())
             except Exception as exc:
                 log.exception("Engine preload failed: %s", exc)
                 self._sig_engine_status.emit("error", f"Load error: {exc}")
@@ -145,12 +164,12 @@ class ReaderController(QObject):
 
     # ---------------- Hook handlers ----------------
 
-    def _handle_f5(self) -> None:
+    def _handle_pause_toggle(self) -> None:
         if not self._ui_active:
             return
         self._toggle_pause()
 
-    def _handle_f6(self) -> None:
+    def _handle_read_trigger(self) -> None:
         if self._ui_active:
             self.stop_reading(play_earcon=True)
             return
@@ -169,7 +188,7 @@ class ReaderController(QObject):
 
     def _on_text_captured(self, text: str) -> None:
         if not text or not text.strip():
-            log.debug("F6 pressed with no selected text; ignoring.")
+            log.debug("Read trigger pressed with no selected text; ignoring.")
             return
         self.start_reading(text)
 
@@ -183,7 +202,6 @@ class ReaderController(QObject):
         if not segments:
             return
 
-        # Cancel any prior session cleanly
         if self._active_session is not None:
             self._active_session.cancel()
             self._active_session = None
@@ -195,7 +213,6 @@ class ReaderController(QObject):
         self.earcons.play_start()
         self.player.start_session(segments, sid)
 
-        # Show floating blob (compact by default) + reader overlay if highlight mode != off
         self.blob.set_expanded(False, instant=True)
         self.blob.clamp_to_screen(tuple(self.settings.blob_pos) if self.settings.blob_pos else None)
         self.blob.show()
@@ -233,8 +250,7 @@ class ReaderController(QObject):
         self.blob.hide()
         self.overlay.hide()
         if self.engine.ready:
-            norm_lbl = "GPU" if self.engine.normalizer_is_gpu else "CPU"
-            self.tray.set_status("idle", f"Ready (F6 read · F5 pause · Norm {norm_lbl})")
+            self.tray.set_status("idle", self._ready_status_text())
 
     def _on_segment_ready(self, session_id: int, seg_idx: int, pcm_48k) -> None:
         self.player.add_segment_audio(session_id, seg_idx, pcm_48k)
@@ -335,7 +351,15 @@ class ReaderController(QObject):
         self.settings.reader_rect = list(rect)
         save_settings(self.settings)
 
-    # ---------------- Settings dialog ----------------
+    def _reset_window_positions(self) -> None:
+        self.settings.blob_pos = None
+        self.settings.reader_rect = None
+        save_settings(self.settings)
+        if self._ui_active:
+            self.blob.clamp_to_screen(None)
+            self.overlay.place_near_blob(self.blob, None)
+
+    # ---------------- Settings studio ----------------
 
     def _open_settings(self) -> None:
         if self._settings_dlg is not None and self._settings_dlg.isVisible():
@@ -343,14 +367,22 @@ class ReaderController(QObject):
             self._settings_dlg.activateWindow()
             return
         norm_mode = "GPU" if self.engine.normalizer_is_gpu else "CPU"
-        dlg = SettingsDialog(self.settings, self.engine.presets, normalizer_mode=norm_mode)
+        dlg = SettingsDialog(
+            self.settings,
+            self.engine.presets,
+            engine=self.engine,
+            hooks=self.hooks,
+            on_reset_positions=self._reset_window_positions,
+            normalizer_mode=norm_mode,
+        )
         dlg.settings_saved.connect(self._apply_settings)
+        dlg.reload_engine_requested.connect(self._preload_engine_async)
         self._settings_dlg = dlg
         dlg.show()
         dlg.raise_()
         dlg.activateWindow()
 
-    def _apply_settings(self, updated: ReaderSettings) -> None:
+    def _apply_settings(self, updated: ReaderSettings, engine_reload_needed: bool) -> None:
         voice_changed = updated.voice != self.settings.voice
         self.settings = updated
         save_settings(self.settings)
@@ -358,8 +390,12 @@ class ReaderController(QObject):
         self.earcons.enabled = updated.earcons_enabled
         self.player.set_volume(updated.volume)
         self.player.set_speed(updated.speed)
-        self.hooks.swallow_f6_when_active = updated.swallow_f6_when_active
-        self.hooks.mouse_trigger = updated.mouse_trigger
+        self.overlay.set_font_size(updated.reader_font_size)
+        self.hooks.update_triggers(updated.read_trigger, updated.pause_trigger, updated.read_swallow_mode)
+        self.blob.set_trigger_labels(
+            format_trigger_label(updated.read_trigger, short=True),
+            format_trigger_label(updated.pause_trigger, short=True),
+        )
         try:
             set_startup_enabled(updated.start_with_windows)
         except Exception as exc:
@@ -373,20 +409,23 @@ class ReaderController(QObject):
                 self.overlay.place_near_blob(self.blob, updated.reader_rect)
                 self.overlay.show()
 
-        if voice_changed and self.engine.ready:
+        if engine_reload_needed:
+            self._preload_engine_async()
+        elif voice_changed and self.engine.ready:
             def switch_worker() -> None:
                 try:
                     self._sig_engine_status.emit("loading", "Switching voice…")
                     resolved = self.engine.switch_voice(updated.voice)
                     self.settings.voice = resolved
                     save_settings(self.settings)
-                    norm_lbl = "GPU" if self.engine.normalizer_is_gpu else "CPU"
-                    self._sig_engine_status.emit("idle", f"Ready (F6 read · F5 pause · Norm {norm_lbl})")
+                    self._sig_engine_status.emit("idle", self._ready_status_text())
                 except Exception as exc:
                     log.exception("Voice switch failed: %s", exc)
                     self._sig_engine_status.emit("error", f"Voice error: {exc}")
 
             threading.Thread(target=switch_worker, name="VelviVoiceSwitch", daemon=True).start()
+        elif self.engine.ready and not self._ui_active:
+            self.tray.set_status("idle", self._ready_status_text())
 
     # ---------------- 60 fps UI Tick ----------------
 

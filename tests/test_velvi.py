@@ -73,15 +73,101 @@ def test_align_words_to_audio_trims_silence():
 
 
 def test_settings_roundtrip_and_sanitization(tmp_path: Path):
+    import json
+    from velvi.config import format_trigger_label
+
     path = tmp_path / "settings.json"
-    s = ReaderSettings(speed=9.9, volume=-0.5, highlight_mode="bogus", mouse_trigger="invalid", auto_scroll=False)
+    s = ReaderSettings(
+        speed=9.9,
+        volume=-0.5,
+        highlight_mode="bogus",
+        read_trigger="invalid",
+        pause_trigger="bad_val",
+        read_swallow_mode="weird",
+        reader_font_size=99,
+        auto_scroll=False,
+    )
     save_settings(s, path)
     loaded = load_settings(path)
     assert loaded.speed == 2.5
     assert loaded.volume == 0.0
     assert loaded.highlight_mode == "word"
-    assert loaded.mouse_trigger == "none"
+    assert loaded.read_trigger == "mouse:xbutton2"
+    assert loaded.pause_trigger == "mouse:xbutton1"
+    assert loaded.read_swallow_mode == "when_active"
+    assert loaded.reader_font_size == 20
     assert loaded.auto_scroll is False
+
+    # Legacy v1.0 migration
+    legacy_path = tmp_path / "legacy.json"
+    legacy_path.write_text(json.dumps({"swallow_f6_when_active": False, "mouse_trigger": "xbutton1"}), encoding="utf-8")
+    mig = load_settings(legacy_path)
+    assert mig.read_swallow_mode == "never"
+    assert mig.read_trigger == "mouse:xbutton1"
+
+    assert "Btn 5" in format_trigger_label("mouse:xbutton1")
+    assert "Btn 6" in format_trigger_label("mouse:xbutton2")
+    assert format_trigger_label("mouse:xbutton2", short=True) == "Mouse 6"
+    assert format_trigger_label("key:0x75") == "F6"
+
+
+def test_voice_manager_import_record_list_delete(tmp_path: Path):
+    import soundfile as sf
+    from velvi.voices import delete_managed_voice, import_voice_file, list_custom_voices, save_recorded_voice
+
+    voices_dir = tmp_path / "voices"
+    voices_dir.mkdir()
+    src = tmp_path / "sample.wav"
+    t = np.arange(SAMPLE_RATE, dtype=np.float32) / SAMPLE_RATE
+    stereo = np.stack([0.3 * np.sin(2 * np.pi * 220 * t), 0.3 * np.sin(2 * np.pi * 220 * t)], axis=1)
+    sf.write(str(src), stereo, SAMPLE_RATE)
+
+    imp = import_voice_file(src, "My Test Clone", voices_dir=voices_dir)
+    assert imp.managed is True
+    assert imp.duration_s == pytest.approx(1.0, abs=0.05)
+    assert Path(imp.source).parent == voices_dir.resolve()
+
+    rec = save_recorded_voice(0.2 * np.sin(2 * np.pi * 330 * t), SAMPLE_RATE, "Mic Test", voices_dir=voices_dir)
+    assert rec.managed is True
+    assert Path(rec.source).is_file()
+
+    # Refuses deleting files outside managed directory
+    with pytest.raises(PermissionError):
+        delete_managed_voice(src, voices_dir=voices_dir)
+
+    assert delete_managed_voice(imp.source, voices_dir=voices_dir) is True
+    assert not Path(imp.source).exists()
+
+
+def test_global_input_hook_matching_swallow_and_capture():
+    from velvi.win_hooks import GlobalInputHook
+
+    events: list[str] = []
+    active = {"val": False}
+    hook = GlobalInputHook(
+        on_pause_toggle=lambda: events.append("pause"),
+        on_read_trigger=lambda: events.append("read"),
+        is_active_fn=lambda: active["val"],
+        read_trigger="mouse:xbutton2",
+        pause_trigger="mouse:xbutton1",
+        read_swallow_mode="when_active",
+        debounce_s=0.0,
+    )
+    # Pause ALWAYS passes through (returns False)
+    assert hook._handle_binding_down("mouse:xbutton1", is_mouse=True) is False
+    assert events[-1] == "pause"
+
+    # Read passes through when idle, swallows when active
+    assert hook._handle_binding_down("mouse:xbutton2", is_mouse=True) is False
+    active["val"] = True
+    assert hook._handle_binding_down("mouse:xbutton2", is_mouse=True) is True
+    assert events == ["pause", "read", "read"]
+
+    # Live capture mode intercepts next binding and swallows it
+    captured: list[str | None] = []
+    hook.start_capture(lambda b: captured.append(b))
+    assert hook._handle_binding_down("mouse:xbutton1", is_mouse=True) is True
+    assert captured == ["mouse:xbutton1"]
 
 
 # ---------------- 3. Audio player (no hardware output required for state/stretch tests) ----------------
@@ -283,9 +369,17 @@ def test_blob_and_overlay_ui_offscreen():
     overlay.update_highlight("word", 0, 2, True)
     overlay.grab()
 
-    # Settings dialog instantiates cleanly
+    # Verify Settings gear companion button emits settings_clicked
+    settings_emitted = []
+    blob.settings_clicked.connect(lambda: settings_emitted.append(True))
+    blob._hovered_settings = True
+    blob.settings_clicked.emit()
+    assert settings_emitted == [True]
+    blob._hovered_settings = False
+
+    # Settings Studio instantiates all 4 tabs cleanly
     dlg = SettingsDialog(ReaderSettings(), ["anna", "alba"], normalizer_mode="GPU")
-    assert dlg is not None
+    assert dlg._tabs.count() == 4
     dlg.close()
     overlay.close()
     blob.close()

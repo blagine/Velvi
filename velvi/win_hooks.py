@@ -1,4 +1,4 @@
-"""Single-instance mutex and low-level Win32 global keyboard/mouse hooks (F5 pass-through, F6/mouse trigger)."""
+"""Single-instance mutex and universal low-level Win32 keyboard/mouse hooks with live trigger recorder."""
 
 from __future__ import annotations
 
@@ -18,13 +18,14 @@ WM_KEYDOWN = 0x0100
 WM_KEYUP = 0x0101
 WM_SYSKEYDOWN = 0x0104
 WM_SYSKEYUP = 0x0105
+WM_MBUTTONDOWN = 0x0207
+WM_MBUTTONUP = 0x0208
 WM_XBUTTONDOWN = 0x020B
+WM_XBUTTONUP = 0x020C
 WM_QUIT = 0x0012
 
-VK_F5 = 0x74
-VK_F6 = 0x75
+VK_ESCAPE = 0x1B
 ERROR_ALREADY_EXISTS = 183
-
 LLKHF_INJECTED = 0x10
 
 user32 = ctypes.windll.user32
@@ -80,8 +81,21 @@ kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 kernel32.CloseHandle.restype = wintypes.BOOL
 
 
+def _xbutton_to_binding(mouse_data: int) -> str:
+    xb = (int(mouse_data) >> 16) & 0xFFFF
+    if xb == 1:
+        return "mouse:xbutton1"
+    if xb == 2:
+        return "mouse:xbutton2"
+    return f"mouse:xbutton:{xb}"
+
+
+def _vk_to_binding(vk: int) -> str:
+    return f"key:0x{int(vk):02X}"
+
+
 class SingleInstanceGuard:
-    """Prevent duplicate Velvi processes fighting over F5/F6 and GPU memory."""
+    """Prevent duplicate Velvi processes fighting over hooks and GPU memory."""
 
     def __init__(self, name: str = "Global\\Velvi_SingleInstance_v1"):
         self._name = name
@@ -110,86 +124,141 @@ class SingleInstanceGuard:
 
 
 class GlobalInputHook:
-    """Global low-level Windows hooks for F5 (pause toggle, pass-through) and F6 / optional Mouse XButton."""
+    """Global low-level Windows hooks supporting any mouse side/middle button or keyboard key."""
 
     def __init__(
         self,
-        on_f5_pause_toggle: Callable[[], None],
-        on_f6_trigger: Callable[[], None],
+        on_pause_toggle: Callable[[], None],
+        on_read_trigger: Callable[[], None],
         is_active_fn: Callable[[], bool],
-        swallow_f6_when_active: bool = True,
-        mouse_trigger: str = "none",
+        read_trigger: str = "mouse:xbutton2",
+        pause_trigger: str = "mouse:xbutton1",
+        read_swallow_mode: str = "when_active",
         debounce_s: float = 0.25,
     ):
-        self._on_f5 = on_f5_pause_toggle
-        self._on_f6 = on_f6_trigger
+        self._on_pause = on_pause_toggle
+        self._on_read = on_read_trigger
         self._is_active_fn = is_active_fn
-        self.swallow_f6_when_active = swallow_f6_when_active
-        self.mouse_trigger = mouse_trigger
+        self._read_trigger = read_trigger.strip().lower()
+        self._pause_trigger = pause_trigger.strip().lower()
+        self._read_swallow_mode = read_swallow_mode
         self._debounce_s = debounce_s
 
-        self._f5_down = False
-        self._f6_down = False
-        self._last_f6_ts = 0.0
+        self._held_keys: set[int] = set()
+        self._swallowed_keys: set[int] = set()
+        self._swallowed_mouse: set[str] = set()
+        self._last_read_ts = 0.0
+        self._last_pause_ts = 0.0
+
+        # Live trigger binding capture state
+        self._capture_cb: Callable[[str | None], None] | None = None
 
         self._kb_hook = None
         self._mouse_hook = None
         self._thread: threading.Thread | None = None
         self._thread_id: int = 0
         self._ready = threading.Event()
-        self._running = False
 
-        # MUST keep strong references on self so ctypes callbacks are never garbage-collected.
+        # Strong references so ctypes callbacks are never garbage-collected.
         self._kb_proc = HOOKPROC(self._keyboard_callback)
         self._mouse_proc = HOOKPROC(self._mouse_callback)
+
+    def update_triggers(self, read_trigger: str, pause_trigger: str, read_swallow_mode: str) -> None:
+        self._read_trigger = (read_trigger or "none").strip().lower()
+        self._pause_trigger = (pause_trigger or "none").strip().lower()
+        self._read_swallow_mode = read_swallow_mode if read_swallow_mode in ("when_active", "always", "never") else "when_active"
+
+    def start_capture(self, on_captured: Callable[[str | None], None]) -> None:
+        self._capture_cb = on_captured
+
+    def cancel_capture(self) -> None:
+        self._capture_cb = None
+
+    def _should_swallow_read(self) -> bool:
+        if self._read_swallow_mode == "always":
+            return True
+        if self._read_swallow_mode == "when_active":
+            return bool(self._is_active_fn())
+        return False
+
+    def _handle_binding_down(self, binding: str, is_mouse: bool, vk: int = 0) -> bool:
+        """Process a logical trigger press. Returns True if event should be swallowed."""
+        # 1. Live capture mode takes highest priority
+        cb = self._capture_cb
+        if cb is not None:
+            self._capture_cb = None
+            if not is_mouse and vk == VK_ESCAPE:
+                cb(None)
+            else:
+                cb(binding)
+            if is_mouse:
+                self._swallowed_mouse.add(binding)
+            else:
+                self._swallowed_keys.add(vk)
+            return True
+
+        now = time.monotonic()
+        # 2. Pause/Resume trigger — ALWAYS passes through to Wispr Flow / active app!
+        if binding == self._pause_trigger and self._pause_trigger != "none":
+            if now - self._last_pause_ts >= 0.14:
+                self._last_pause_ts = now
+                self._on_pause()
+            return False
+
+        # 3. Read/Stop trigger
+        if binding == self._read_trigger and self._read_trigger != "none":
+            swallow = self._should_swallow_read()
+            if now - self._last_read_ts >= self._debounce_s:
+                self._last_read_ts = now
+                self._on_read()
+            if swallow:
+                if is_mouse:
+                    self._swallowed_mouse.add(binding)
+                else:
+                    self._swallowed_keys.add(vk)
+                return True
+        return False
 
     def _keyboard_callback(self, n_code: int, w_param: int, l_param: int) -> int:
         if n_code >= 0:
             try:
                 info = ctypes.cast(l_param, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
                 vk = int(info.vkCode)
-                is_injected = bool(info.flags & LLKHF_INJECTED)
-                if not is_injected:
-                    if vk == VK_F5:
-                        if w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
-                            if not self._f5_down:
-                                self._f5_down = True
-                                self._on_f5()
-                        elif w_param in (WM_KEYUP, WM_SYSKEYUP):
-                            self._f5_down = False
-                        # Always pass F5 straight through to Wispr Flow / active app.
-                        return user32.CallNextHookEx(self._kb_hook, n_code, w_param, l_param)
-
-                    if vk == VK_F6:
-                        if w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
-                            if not self._f6_down:
-                                self._f6_down = True
-                                now = time.monotonic()
-                                swallow = self.swallow_f6_when_active and self._is_active_fn()
-                                if now - self._last_f6_ts >= self._debounce_s:
-                                    self._last_f6_ts = now
-                                    self._on_f6()
-                                if swallow:
-                                    return 1
-                        elif w_param in (WM_KEYUP, WM_SYSKEYUP):
-                            self._f6_down = False
+                if not (info.flags & LLKHF_INJECTED):
+                    if w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                        if vk not in self._held_keys:
+                            self._held_keys.add(vk)
+                            binding = _vk_to_binding(vk).lower()
+                            if self._handle_binding_down(binding, is_mouse=False, vk=vk):
+                                return 1
+                    elif w_param in (WM_KEYUP, WM_SYSKEYUP):
+                        self._held_keys.discard(vk)
+                        if vk in self._swallowed_keys:
+                            self._swallowed_keys.discard(vk)
+                            return 1
             except Exception as exc:
                 log.exception("Keyboard hook error: %s", exc)
         return user32.CallNextHookEx(self._kb_hook, n_code, w_param, l_param)
 
     def _mouse_callback(self, n_code: int, w_param: int, l_param: int) -> int:
-        if n_code >= 0 and w_param == WM_XBUTTONDOWN and self.mouse_trigger != "none":
+        if n_code >= 0:
             try:
-                info = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                xbutton = (int(info.mouseData) >> 16) & 0xFFFF
-                target = 1 if self.mouse_trigger == "xbutton1" else 2
-                if xbutton == target:
-                    now = time.monotonic()
-                    swallow = self.swallow_f6_when_active and self._is_active_fn()
-                    if now - self._last_f6_ts >= self._debounce_s:
-                        self._last_f6_ts = now
-                        self._on_f6()
-                    if swallow:
+                if w_param in (WM_XBUTTONDOWN, WM_MBUTTONDOWN):
+                    if w_param == WM_MBUTTONDOWN:
+                        binding = "mouse:middle"
+                    else:
+                        info = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+                        binding = _xbutton_to_binding(info.mouseData)
+                    if self._handle_binding_down(binding, is_mouse=True):
+                        return 1
+                elif w_param in (WM_XBUTTONUP, WM_MBUTTONUP):
+                    if w_param == WM_MBUTTONUP:
+                        binding = "mouse:middle"
+                    else:
+                        info = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+                        binding = _xbutton_to_binding(info.mouseData)
+                    if binding in self._swallowed_mouse:
+                        self._swallowed_mouse.discard(binding)
                         return 1
             except Exception as exc:
                 log.exception("Mouse hook error: %s", exc)
@@ -203,7 +272,6 @@ class GlobalInputHook:
             log.error("Failed to install WH_KEYBOARD_LL hook.")
         if not self._mouse_hook:
             log.warning("Failed to install WH_MOUSE_LL hook.")
-        self._running = True
         self._ready.set()
 
         msg = wintypes.MSG()
@@ -217,7 +285,6 @@ class GlobalInputHook:
         if self._mouse_hook:
             user32.UnhookWindowsHookEx(self._mouse_hook)
             self._mouse_hook = None
-        self._running = False
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -228,6 +295,7 @@ class GlobalInputHook:
         self._ready.wait(timeout=2.0)
 
     def stop(self) -> None:
+        self.cancel_capture()
         if self._thread_id:
             user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
         if self._thread:
