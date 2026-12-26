@@ -403,14 +403,34 @@ def test_audio_player_speed_seek_pause_and_visualizer():
 # ---------------- 4. Real VelvetEngine integration test ----------------
 
 
+def test_installed_voice_library_is_private(tmp_path, monkeypatch):
+    from velvi import voices
+
+    project = tmp_path / "program" / "1.4.0"
+    data = tmp_path / "local"
+    sibling = project.parent / "outputs" / "voices"
+    sibling.mkdir(parents=True)
+    (sibling / "outside.wav").touch()
+    managed = data / "voices"
+    managed.mkdir(parents=True)
+    monkeypatch.setattr(voices, "PROJECT_ROOT", project)
+    monkeypatch.setattr(voices, "APP_DATA_DIR", data)
+    monkeypatch.setattr(voices, "resolve_voices_dir", lambda: managed)
+    assert voices.list_custom_voices() == []
+    (managed / "mine.wav").touch()
+    assert [v.name for v in voices.list_custom_voices()] == ["mine"]
+    monkeypatch.setattr(voices, "APP_DATA_DIR", project)
+    assert {v.name for v in voices.list_custom_voices()} == {"mine", "outside"}
+
+
 def test_velvet_engine_hybrid_gpu_norm_cpu_48k_lavasr():
-    voice_path = ROOT.parent / "outputs" / "voices" / "clone_eye_0ba87a.wav"
-    if not voice_path.is_file():
-        pytest.skip("User reference voice file not present in this checkout.")
+    voice_path = os.environ.get("VELVI_TEST_VOICE")
+    if not voice_path:
+        pytest.skip("Set VELVI_TEST_VOICE to a test recording to run the GPU integration test.")
 
     engine = VelvetEngine()
     try:
-        engine.load(voice=str(voice_path))
+        engine.load(voice=voice_path)
         assert engine.ready is True
         assert engine.normalizer_is_gpu is True
         assert "anna" in engine.presets

@@ -16,6 +16,12 @@ velvi/settings.json
 !velvi/sounds/start.wav
 !velvi/sounds/stop.wav
 *.wave
+*.flac
+*.ogg
+*.mp3
+*.m4a
+voices/
+outputs/
 
 # Downloaded models
 velvet_models/

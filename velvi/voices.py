@@ -14,7 +14,7 @@ import numpy as np
 import sounddevice as sd
 import soundfile as sf
 
-from .config import PROJECT_ROOT, SAMPLE_RATE, resolve_voices_dir
+from .config import APP_DATA_DIR, PROJECT_ROOT, SAMPLE_RATE, resolve_voices_dir
 
 log = logging.getLogger("velvi.voices")
 
@@ -57,13 +57,13 @@ def _inspect_wav(path: Path, managed: bool) -> VoiceEntry | None:
 
 
 def list_custom_voices(extra_dirs: list[Path] | None = None) -> list[VoiceEntry]:
-    """Scan managed voices/ directory plus sibling VelvetVoice outputs/voices/ if present."""
+    """Only source checkouts auto-discover sibling VelvetVoice recordings."""
     managed_dir = resolve_voices_dir().resolve()
     scan_dirs: list[tuple[Path, bool]] = [(managed_dir, True)]
     if extra_dirs is not None:
         for d in extra_dirs:
             scan_dirs.append((d.resolve(), False))
-    else:
+    elif APP_DATA_DIR == PROJECT_ROOT:
         sibling = PROJECT_ROOT.parent / "outputs" / "voices"
         if sibling.is_dir():
             scan_dirs.append((sibling.resolve(), False))
