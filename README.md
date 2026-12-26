@@ -42,7 +42,7 @@ No copy-pasting into browser tabs. No Electron bloat. No monthly subscription. J
   3. **Auto-Scroll Toggle**
   4. **Volume** *(click to mute, hover to slide `0–100%`)*
   5. **Playback Speed** *(click presets, hover to slide `0.5×–2.5×`, pitch-preserving via Pedalboard)*
-- **Click-to-Seek Reader Overlay** — Frosted dark follow-along panel with crisp word or sentence highlighting, hover target confirmation, and instant click-to-jump without waiting for earlier sentences to finish. Manual scrolling immediately pauses auto-scroll so it never fights you.
+- **On-Screen In-Place Highlighting (Default)** — Highlights the **actual words right on your page** (Chrome, Edge, VS Code, Electron apps, Word, PDFs) using a 100% transparent, click-through overlay powered by **Windows' built-in WinRT OCR** (**0 model downloads, 0 VRAM, ~32 ms**). Hover any word on the page to preview your seek target, left-click it to jump straight there, and scroll naturally — or switch to the optional **Popup Reader Window** anytime in Settings or the tray menu!
 - **Universal Selected-Text Capture** — Uses **Windows UI Automation** first (zero clipboard flicker), with a safe `Ctrl+C` fallback that backs up and restores your clipboard and never reads stale clipboard contents.
 - **Built for Wispr Flow Users** — Press **`MB4`** *(Side Back / XButton1)* to pause/resume Velvi while passing the press straight through untouched to Wispr Flow for seamless dictation. Press **`MB5`** *(Side Forward / XButton2)* while idle to read, or while speaking to stop and dismiss immediately. Every trigger can be rebound live to any mouse button or keyboard key in Settings!
 - **4-Tab Settings Studio** — Accessible right from the **`⚙` gear button** on the expanded blob or the tray icon: manage/preview voices, import `.wav/.flac/.ogg` clones, **record your own voice via microphone**, **generate new AI voices from text prompts**, bind live mouse/keyboard triggers, tune font size, and tweak engine parameters.
@@ -81,7 +81,7 @@ The installer automatically:
 | Pause / Resume *(passes through to Wispr Flow)* | **`MB4`** *(Side Back / XButton1 — rebindable live)* |
 | Expand / Collapse control stack | Left-click blob *(drag to reposition)* |
 | Open Settings Studio (voices, cloning, triggers) | **`⚙` gear button** on expanded blob or right-click tray icon |
-| Seek to any word | Click any word in the reader overlay |
+| Follow-Along Style | **`On-Screen Flow`** *(default)* or **`Popup Reader Window`** in Settings / Tray |
 | Scrub timeline | Click or drag the vertical playhead |
 | Volume & Speed sliders | Hover over the Volume or Speed circle |
 

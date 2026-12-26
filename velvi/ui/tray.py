@@ -46,13 +46,21 @@ class ReaderTray(QSystemTrayIcon):
 
     open_settings_requested = Signal()
     highlight_mode_selected = Signal(str)
+    follow_style_selected = Signal(str)
     auto_scroll_toggled = Signal(bool)
     startup_toggled = Signal(bool)
     test_read_requested = Signal()
     reload_engine_requested = Signal()
     quit_requested = Signal()
 
-    def __init__(self, highlight_mode: str, auto_scroll: bool, start_with_windows: bool, parent=None):
+    def __init__(
+        self,
+        highlight_mode: str,
+        auto_scroll: bool,
+        start_with_windows: bool,
+        follow_style: str = "on_screen",
+        parent=None,
+    ):
         super().__init__(make_tray_icon("loading"), parent)
         self.setToolTip("Velvi — Loading engine…")
 
@@ -78,6 +86,19 @@ class ReaderTray(QSystemTrayIcon):
             self._hl_group.addAction(act)
             hl_menu.addAction(act)
             self._hl_actions[key] = act
+
+        # Follow style submenu (On-Screen Flow vs Popup Reader)
+        style_menu = menu.addMenu("Follow Style")
+        self._style_group = QActionGroup(style_menu)
+        self._style_group.setExclusive(True)
+        self._style_actions: dict[str, QAction] = {}
+        for key, label in (("on_screen", "On-Screen Flow"), ("popup", "Popup Reader Window")):
+            act = QAction(label, style_menu, checkable=True)
+            act.setChecked(key == follow_style)
+            act.triggered.connect(lambda _checked=False, s=key: self.follow_style_selected.emit(s))
+            self._style_group.addAction(act)
+            style_menu.addAction(act)
+            self._style_actions[key] = act
 
         self._auto_scroll_act = QAction("Auto-Scroll", menu, checkable=True)
         self._auto_scroll_act.setChecked(auto_scroll)
@@ -115,9 +136,19 @@ class ReaderTray(QSystemTrayIcon):
         self._status_action.setText(f"Status: {text}")
         self.setToolTip(f"Velvi — {text}")
 
-    def sync_preferences(self, highlight_mode: str, auto_scroll: bool, start_with_windows: bool) -> None:
+    def sync_preferences(
+        self,
+        highlight_mode: str,
+        auto_scroll: bool,
+        start_with_windows: bool,
+        follow_style: str | None = None,
+    ) -> None:
         act = self._hl_actions.get(highlight_mode)
         if act is not None:
             act.setChecked(True)
+        if follow_style is not None:
+            sact = self._style_actions.get(follow_style)
+            if sact is not None:
+                sact.setChecked(True)
         self._auto_scroll_act.setChecked(auto_scroll)
         self._startup_act.setChecked(start_with_windows)

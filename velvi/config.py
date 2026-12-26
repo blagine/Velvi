@@ -58,6 +58,7 @@ FALLBACK_PRESETS = [
 ]
 
 VALID_HIGHLIGHT_MODES = ("word", "sentence", "off")
+VALID_FOLLOW_STYLES = ("on_screen", "popup")
 VALID_SWALLOW_MODES = ("when_active", "always", "never")
 VALID_CODECS = ("48k", "24k")
 
@@ -199,6 +200,7 @@ class ReaderSettings:
     volume: float = 0.9
     muted: bool = False
     highlight_mode: str = "word"
+    follow_style: str = "on_screen"
     auto_scroll: bool = True
     earcons_enabled: bool = True
     read_trigger: str = DEFAULT_READ_TRIGGER
@@ -219,6 +221,8 @@ class ReaderSettings:
         self.muted = bool(self.muted)
         if self.highlight_mode not in VALID_HIGHLIGHT_MODES:
             self.highlight_mode = "word"
+        if self.follow_style not in VALID_FOLLOW_STYLES:
+            self.follow_style = "on_screen"
         self.auto_scroll = bool(self.auto_scroll)
         self.earcons_enabled = bool(self.earcons_enabled)
         if not is_valid_trigger(self.read_trigger):

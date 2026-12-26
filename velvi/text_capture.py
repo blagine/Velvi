@@ -117,6 +117,13 @@ def _capture_via_uia() -> str:
                                     parts.append(txt)
                             joined = "\n".join(parts).strip()
                             if joined:
+                                # Gently collapse selection on UIA-capable apps without destructive key presses
+                                try:
+                                    r0 = ranges[0]
+                                    r0.MoveEndpointByRange(1, r0, 0)
+                                    r0.Select()
+                                except Exception:
+                                    pass
                                 return joined
                 except Exception:
                     pass

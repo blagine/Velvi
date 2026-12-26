@@ -489,11 +489,22 @@ class SettingsDialog(QDialog):
         self._hl_combo.setCurrentIndex(max(0, hidx))
         form.addRow("Highlight Mode:", self._hl_combo)
 
+        self._style_combo = QComboBox()
+        self._style_combo.addItem("On-Screen Flow (Highlight directly on page)", "on_screen")
+        self._style_combo.addItem("Popup Reader Window (Floating text card)", "popup")
+        st_idx = self._style_combo.findData(self._original.follow_style)
+        self._style_combo.setCurrentIndex(max(0, st_idx))
+        form.addRow("Follow-Along Style:", self._style_combo)
+
         self._font_spin = QSpinBox()
         self._font_spin.setRange(10, 20)
         self._font_spin.setSuffix(" pt")
         self._font_spin.setValue(self._original.reader_font_size)
-        form.addRow("Reader Font Size:", self._font_spin)
+        self._font_spin.setEnabled(self._original.follow_style == "popup")
+        self._style_combo.currentIndexChanged.connect(
+            lambda: self._font_spin.setEnabled(self._style_combo.currentData() == "popup")
+        )
+        form.addRow("Popup Font Size:", self._font_spin)
 
         self._chk_autoscroll = QCheckBox("Auto-scroll reader overlay with active word")
         self._chk_autoscroll.setChecked(self._original.auto_scroll)
@@ -857,6 +868,7 @@ class SettingsDialog(QDialog):
         updated.speed = round(self._speed_spin.value(), 2)
         updated.volume = round(self._vol_slider.value() / 100.0, 2)
         updated.highlight_mode = str(self._hl_combo.currentData())
+        updated.follow_style = str(self._style_combo.currentData())
         updated.reader_font_size = int(self._font_spin.value())
         updated.auto_scroll = self._chk_autoscroll.isChecked()
         updated.start_with_windows = self._chk_startup.isChecked()

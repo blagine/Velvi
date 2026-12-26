@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "velvi"
-version = "1.0.0"
-description = "Open-source local Windows TTS reader & Speechify alternative powered by VelvetVoice (48 kHz LavaSR) with an animated eye-tracking blob, click-to-seek overlay, custom voice cloning, and global F6/F5 controls."
+version = "1.2.0"
+description = "Open-source local Windows TTS reader & Speechify alternative powered by VelvetVoice (48 kHz LavaSR) with zero-window in-place word highlighting, an animated eye-tracking blob, click-to-seek, custom voice cloning, and MB4/MB5 controls."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -46,6 +46,13 @@ dependencies = [
     "numpy>=1.24",
     "soundfile>=0.12",
     "huggingface-hub>=0.23",
+    "winrt-runtime>=4.0 ; sys_platform == 'win32'",
+    "winrt-Windows.Foundation ; sys_platform == 'win32'",
+    "winrt-Windows.Foundation.Collections ; sys_platform == 'win32'",
+    "winrt-Windows.Globalization ; sys_platform == 'win32'",
+    "winrt-Windows.Graphics.Imaging ; sys_platform == 'win32'",
+    "winrt-Windows.Media.Ocr ; sys_platform == 'win32'",
+    "winrt-Windows.Storage.Streams ; sys_platform == 'win32'",
     "velvet_tts @ git+https://github.com/ysharma3501/VelvetVoice.git",
 ]
 

@@ -18,13 +18,24 @@ WM_KEYDOWN = 0x0100
 WM_KEYUP = 0x0101
 WM_SYSKEYDOWN = 0x0104
 WM_SYSKEYUP = 0x0105
+WM_LBUTTONDOWN = 0x0201
+WM_LBUTTONUP = 0x0202
 WM_MBUTTONDOWN = 0x0207
 WM_MBUTTONUP = 0x0208
+WM_MOUSEWHEEL = 0x020A
 WM_XBUTTONDOWN = 0x020B
 WM_XBUTTONUP = 0x020C
+WM_MOUSEHWHEEL = 0x020E
 WM_QUIT = 0x0012
 
 VK_ESCAPE = 0x1B
+VK_PRIOR = 0x21
+VK_NEXT = 0x22
+VK_END = 0x23
+VK_HOME = 0x24
+VK_UP = 0x26
+VK_DOWN = 0x28
+_SCROLL_VKS = {VK_PRIOR, VK_NEXT, VK_END, VK_HOME, VK_UP, VK_DOWN}
 ERROR_ALREADY_EXISTS = 183
 VELVI_INJECTED_TAG = 0x56454C56
 
@@ -135,10 +146,16 @@ class GlobalInputHook:
         pause_trigger: str = "mouse:xbutton1",
         read_swallow_mode: str = "when_active",
         debounce_s: float = 0.25,
+        on_scroll_activity: Callable[[], None] | None = None,
+        check_word_click_fn: Callable[[int, int], tuple[int, int] | None] | None = None,
+        on_word_click_seek: Callable[[int, int], None] | None = None,
     ):
         self._on_pause = on_pause_toggle
         self._on_read = on_read_trigger
         self._is_active_fn = is_active_fn
+        self._on_scroll = on_scroll_activity
+        self._check_word_click = check_word_click_fn
+        self._on_word_click_seek = on_word_click_seek
         self._read_trigger = read_trigger.strip().lower()
         self._pause_trigger = pause_trigger.strip().lower()
         self._read_swallow_mode = read_swallow_mode
@@ -226,6 +243,8 @@ class GlobalInputHook:
                 vk = int(info.vkCode)
                 if info.dwExtraInfo != VELVI_INJECTED_TAG:
                     if w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                        if vk in _SCROLL_VKS and self._is_active_fn() and self._on_scroll is not None:
+                            self._on_scroll()
                         if vk not in self._held_keys:
                             self._held_keys.add(vk)
                             binding = _vk_to_binding(vk).lower()
@@ -243,7 +262,24 @@ class GlobalInputHook:
     def _mouse_callback(self, n_code: int, w_param: int, l_param: int) -> int:
         if n_code >= 0:
             try:
-                if w_param in (WM_XBUTTONDOWN, WM_MBUTTONDOWN):
+                if w_param in (WM_MOUSEWHEEL, WM_MOUSEHWHEEL):
+                    info = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+                    if info.dwExtraInfo != VELVI_INJECTED_TAG and self._is_active_fn() and self._on_scroll is not None:
+                        self._on_scroll()
+                elif w_param == WM_LBUTTONDOWN:
+                    if self._capture_cb is None and self._is_active_fn() and self._check_word_click is not None:
+                        info = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+                        hit = self._check_word_click(int(info.pt.x), int(info.pt.y))
+                        if hit is not None:
+                            if self._on_word_click_seek is not None:
+                                self._on_word_click_seek(hit[0], hit[1])
+                            self._swallowed_mouse.add("mouse:left")
+                            return 1
+                elif w_param == WM_LBUTTONUP:
+                    if "mouse:left" in self._swallowed_mouse:
+                        self._swallowed_mouse.discard("mouse:left")
+                        return 1
+                elif w_param in (WM_XBUTTONDOWN, WM_MBUTTONDOWN):
                     if w_param == WM_MBUTTONDOWN:
                         binding = "mouse:middle"
                     else:

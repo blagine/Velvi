@@ -92,11 +92,17 @@ def test_settings_roundtrip_and_sanitization(tmp_path: Path):
     assert loaded.speed == 2.5
     assert loaded.volume == 0.0
     assert loaded.highlight_mode == "word"
+    assert loaded.follow_style == "on_screen"
     assert loaded.read_trigger == "mouse:xbutton2"
     assert loaded.pause_trigger == "mouse:xbutton1"
     assert loaded.read_swallow_mode == "when_active"
     assert loaded.reader_font_size == 20
     assert loaded.auto_scroll is False
+
+    # Verify popup style persists cleanly
+    s_popup = ReaderSettings(follow_style="popup")
+    save_settings(s_popup, path)
+    assert load_settings(path).follow_style == "popup"
 
     # Legacy v1.0 migration
     legacy_path = tmp_path / "legacy.json"
@@ -169,6 +175,77 @@ def test_global_input_hook_matching_swallow_and_capture():
     hook.start_capture(lambda b: captured.append(b))
     assert hook._handle_binding_down("mouse:xbutton1", is_mouse=True) is True
     assert captured == ["mouse:xbutton1"]
+
+
+def test_winrt_ocr_and_sequence_alignment():
+    from PySide6.QtCore import QRectF, Qt
+    from PySide6.QtGui import QColor, QFont, QImage, QPainter
+    from PySide6.QtWidgets import QApplication
+    from velvi.screen_locator import locate_segments_in_image
+
+    app = QApplication.instance() or QApplication([])
+
+    def render_page(text: str) -> tuple[bytes, int, int, QRectF]:
+        w, h = 760, 180
+        img = QImage(w, h, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(QColor(18, 22, 29))
+        p = QPainter(img)
+        p.setPen(QColor(225, 232, 240))
+        p.setFont(QFont("Segoe UI", 14))
+        p.drawText(QRectF(24, 24, w - 48, h - 48), Qt.TextFlag.TextWordWrap, text)
+        p.end()
+        return bytes(img.constBits()), w, h, QRectF(100, 100, w, h)
+
+    full_text = (
+        "Highlight any text across Chrome, Edge, or Antigravity and press MB5 to hear it read aloud. "
+        "Hover over any word directly on the original page to jump straight there immediately."
+    )
+    segs = segment_text(full_text)
+
+    # 1. Full text visible
+    raw, w, h, host = render_page(full_text)
+    res_full = locate_segments_in_image(segs, raw, w, h, host, dpr=1.0, phys_origin=(100.0, 100.0))
+    assert len(res_full.word_rects) >= 18
+    assert len(res_full.word_rects_phys) == len(res_full.word_rects)
+    assert res_full.min_flat_idx == 0
+
+    # 2. Partial/scrolled viewport (only second sentence on screen!)
+    partial_text = "Hover over any word directly on the original page to jump straight there immediately."
+    raw_p, wp, hp, host_p = render_page(partial_text)
+    res_part = locate_segments_in_image(segs, raw_p, wp, hp, host_p, dpr=1.0, phys_origin=(100.0, 100.0))
+    assert len(res_part.word_rects) >= 10
+    assert res_part.min_flat_idx is not None and res_part.min_flat_idx >= 10
+
+    # 3. Unrelated text -> zero ghost boxes!
+    raw_u, wu, hu, host_u = render_page("Completely unrelated shopping list bananas apples coffee beans.")
+    res_unrel = locate_segments_in_image(segs, raw_u, wu, hu, host_u, dpr=1.0, phys_origin=(100.0, 100.0))
+    assert len(res_unrel.word_rects) == 0
+
+
+def test_inplace_highlight_overlay_offscreen():
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QRectF
+    from PySide6.QtWidgets import QApplication
+    from velvi.ui.highlight_overlay import InPlaceHighlightOverlay
+
+    app = QApplication.instance() or QApplication([])
+    ov = InPlaceHighlightOverlay()
+    host = QRectF(50, 50, 500, 200)
+    rects = {
+        (0, 0): QRectF(80, 90, 52, 20),
+        (0, 1): QRectF(140, 90, 44, 20),
+        (0, 2): QRectF(192, 90, 70, 20),
+        (0, 3): QRectF(80, 122, 60, 20),
+    }
+    ov.set_word_rects(rects, host)
+    for mode in ("word", "sentence", "off"):
+        ov.set_active(mode, 0, 1)
+        ov.set_hovered((0, 2))
+        ov.tick(0.05)
+        ov.grab()
+    assert len(ov._seg_rects[0]) == 2  # Merged into 2 visual line bars!
+    ov.close()
+    app.processEvents()
 
 
 # ---------------- 3. Audio player (no hardware output required for state/stretch tests) ----------------
