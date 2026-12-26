@@ -4,8 +4,16 @@ from __future__ import annotations
 
 import logging
 from logging.handlers import RotatingFileHandler
+import os
 import signal
 import sys
+
+# Under pythonw.exe on Windows, stdout/stderr are None; libraries like tqdm/transformers
+# or print() calls will crash unless routed to os.devnull.
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 from PySide6.QtWidgets import QApplication
 
@@ -24,7 +32,7 @@ def _configure_logging() -> None:
     fh = RotatingFileHandler(str(LOG_PATH), maxBytes=1_000_000, backupCount=2, encoding="utf-8")
     fh.setFormatter(fmt)
     root_log.addHandler(fh)
-    if sys.stderr is not None:
+    if sys.stderr is not None and getattr(sys.stderr, "name", "") != os.devnull:
         sh = logging.StreamHandler(sys.stderr)
         sh.setFormatter(fmt)
         root_log.addHandler(sh)

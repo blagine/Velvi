@@ -8,17 +8,17 @@ import threading
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import QApplication
 
-from ..audio_player import EarconPlayer, SegmentAudioPlayer
-from ..config import ReaderSettings, load_settings, save_settings
-from ..startup import set_startup_enabled
-from ..text_capture import capture_selected_text
-from ..text_segments import segment_text
-from ..tts_engine import SynthesisSession, VelvetEngine
-from ..win_hooks import GlobalInputHook
-from .blob_widget import BlobWidget
-from .reader_overlay import ReaderOverlayWidget
-from .settings_dialog import SettingsDialog
-from .tray import ReaderTray
+from .audio_player import EarconPlayer, SegmentAudioPlayer
+from .config import ReaderSettings, load_settings, save_settings
+from .startup import set_startup_enabled
+from .text_capture import capture_selected_text
+from .text_segments import segment_text
+from .tts_engine import SynthesisSession, VelvetEngine
+from .win_hooks import GlobalInputHook
+from .ui.blob_widget import BlobWidget
+from .ui.reader_overlay import ReaderOverlayWidget
+from .ui.settings_dialog import SettingsDialog
+from .ui.tray import ReaderTray
 
 log = logging.getLogger("velvi.controller")
 
