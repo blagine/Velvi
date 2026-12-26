@@ -1,0 +1,64 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "velvi"
+version = "1.0.0"
+description = "Open-source local Windows TTS reader & Speechify alternative powered by VelvetVoice (48 kHz LavaSR) with an animated eye-tracking blob, click-to-seek overlay, custom voice cloning, and global F6/F5 controls."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+keywords = [
+    "text-to-speech",
+    "tts",
+    "speechify-alternative",
+    "local-tts",
+    "offline-tts",
+    "voice-cloning",
+    "windows",
+    "velvetvoice",
+    "lavasr",
+    "read-aloud",
+    "accessibility",
+    "wispr-flow",
+    "pyside6",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Win32 (MS Windows)",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows :: Windows 10",
+    "Operating System :: Microsoft :: Windows :: Windows 11",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Sound/Audio :: Speech",
+    "Topic :: Utilities",
+]
+dependencies = [
+    "PySide6-Essentials>=6.7",
+    "sounddevice>=0.4.6",
+    "uiautomation>=2.0.18",
+    "pedalboard>=0.9.8",
+    "numpy>=1.24",
+    "soundfile>=0.12",
+    "huggingface-hub>=0.23",
+    "velvet_tts @ git+https://github.com/ysharma3501/VelvetVoice.git",
+]
+
+[project.urls]
+Homepage = "https://github.com/blagine/Velvi"
+Repository = "https://github.com/blagine/Velvi"
+Issues = "https://github.com/blagine/Velvi/issues"
+
+[project.gui-scripts]
+velvi = "velvi.__main__:main"
+
+[project.scripts]
+velvi-cli = "velvi.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["velvi*"]

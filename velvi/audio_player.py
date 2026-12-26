@@ -1,0 +1,594 @@
+"""Audio earcons and gapless 48 kHz segment audio player with pitch-preserving speed and visualizer FFT."""
+
+from __future__ import annotations
+
+import io
+import logging
+import math
+import threading
+import wave
+from typing import Callable
+
+import numpy as np
+import pedalboard
+import sounddevice as sd
+
+from .config import SAMPLE_RATE
+from .text_segments import TextSegment
+
+log = logging.getLogger("velvi.audio")
+
+try:
+    import winsound
+except ImportError:
+    winsound = None
+
+
+def _synthesize_chime_wav(notes_hz: list[tuple[float, float, float]], gain: float = 0.22) -> bytes:
+    """Synthesize a soft, warm sine chime into an in-memory 16-bit PCM 48 kHz WAV buffer."""
+    sr = SAMPLE_RATE
+    total_dur = max(start + dur for _, start, dur in notes_hz) + 0.04
+    buf = np.zeros(int(sr * total_dur), dtype=np.float32)
+
+    for freq, start_s, dur_s in notes_hz:
+        n = int(sr * dur_s)
+        t = np.arange(n, dtype=np.float32) / sr
+        env = np.sin(np.pi * np.clip(t / dur_s, 0.0, 1.0)) ** 1.3
+        # Tiny gentle 2nd harmonic for warmth
+        tone = np.sin(2.0 * math.pi * freq * t) + 0.18 * np.sin(4.0 * math.pi * freq * t)
+        i0 = int(sr * start_s)
+        buf[i0 : i0 + n] += (tone * env * gain).astype(np.float32)
+
+    peak = float(np.max(np.abs(buf))) if buf.size else 1.0
+    if peak > 0.95:
+        buf *= 0.95 / peak
+    pcm16 = (np.clip(buf, -1.0, 1.0) * 32767.0).astype("<i2")
+
+    out = io.BytesIO()
+    with wave.open(out, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm16.tobytes())
+    return out.getvalue()
+
+
+class EarconPlayer:
+    """Zero-latency non-blocking start/stop earcons."""
+
+    def __init__(self, enabled: bool = True):
+        self.enabled = enabled
+        self._start_wav = _synthesize_chime_wav([(523.25, 0.0, 0.09), (659.25, 0.06, 0.13)], gain=0.18)
+        self._stop_wav = _synthesize_chime_wav([(493.88, 0.0, 0.08), (392.0, 0.05, 0.11)], gain=0.14)
+
+    def play_start(self) -> None:
+        if self.enabled and winsound is not None:
+            winsound.PlaySound(self._start_wav, winsound.SND_MEMORY | winsound.SND_ASYNC)
+
+    def play_stop(self) -> None:
+        if self.enabled and winsound is not None:
+            winsound.PlaySound(self._stop_wav, winsound.SND_MEMORY | winsound.SND_ASYNC)
+
+
+class SegmentAudioPlayer:
+    """Low-latency 48 kHz mono streaming player with cached pedalboard time-stretching and live FFT."""
+
+    def __init__(
+        self,
+        sample_rate: int = SAMPLE_RATE,
+        volume: float = 0.9,
+        muted: bool = False,
+        speed: float = 1.0,
+        on_need_segment: Callable[[int], None] | None = None,
+        on_finished: Callable[[], None] | None = None,
+    ):
+        self.sample_rate = sample_rate
+        self._lock = threading.Lock()
+        self._volume = max(0.0, min(1.0, float(volume)))
+        self._muted = bool(muted)
+        self._speed = round(max(0.5, min(2.5, float(speed))), 2)
+        self._on_need_segment = on_need_segment
+        self._on_finished = on_finished
+
+        self._segments: list[TextSegment] = []
+        self._raw_pcm: dict[int, np.ndarray] = {}
+        self._stretched_cache: dict[tuple[int, float], np.ndarray] = {}
+        self._stretch_inflight: set[tuple[int, float]] = set()
+        self._stretch_event = threading.Event()
+        self._stretch_stop = threading.Event()
+        self._stretch_queue: list[tuple[int, float]] = []
+
+        self._state: str = "idle"  # idle | preparing | playing | paused | buffering | finished | error
+        self._error_text: str = ""
+        self._active_seg: int = 0
+        self._sample_cursor: int = 0
+        self._fade_gain: float = 1.0
+        self._pause_pending: bool = False
+        self._session_id: int = 0
+
+        # Live visualizer state updated on every audio block
+        self._vis_block = np.zeros(1024, dtype=np.float32)
+        self._vis_rms: float = 0.0
+        self._vis_bands: tuple[float, ...] = (0.0, 0.0, 0.0, 0.0, 0.0)
+        self._finished_emitted: bool = False
+
+        self._stream: sd.OutputStream | None = None
+        self._stretch_thread = threading.Thread(target=self._stretch_worker, name="VelviStretch", daemon=True)
+        self._stretch_thread.start()
+
+    def _ensure_stream(self) -> None:
+        if self._stream is not None:
+            return
+        try:
+            self._stream = sd.OutputStream(
+                samplerate=self.sample_rate,
+                channels=1,
+                dtype="float32",
+                blocksize=1024,
+                callback=self._audio_callback,
+            )
+            self._stream.start()
+        except Exception as exc:
+            log.exception("Failed to open sounddevice OutputStream: %s", exc)
+            self._state = "error"
+            self._error_text = f"Audio error: {exc}"
+
+    def start_session(self, segments: list[TextSegment], session_id: int) -> None:
+        with self._lock:
+            self._session_id = session_id
+            self._segments = segments
+            self._raw_pcm.clear()
+            self._stretched_cache.clear()
+            self._stretch_inflight.clear()
+            self._stretch_queue.clear()
+            self._active_seg = 0
+            self._sample_cursor = 0
+            self._fade_gain = 1.0
+            self._pause_pending = False
+            self._finished_emitted = False
+            self._error_text = ""
+            self._vis_rms = 0.0
+            self._vis_bands = (0.0, 0.0, 0.0, 0.0, 0.0)
+            self._state = "preparing" if segments else "idle"
+        self._ensure_stream()
+
+    def stop(self) -> None:
+        with self._lock:
+            self._session_id += 1
+            self._segments = []
+            self._raw_pcm.clear()
+            self._stretched_cache.clear()
+            self._stretch_inflight.clear()
+            self._stretch_queue.clear()
+            self._active_seg = 0
+            self._sample_cursor = 0
+            self._state = "idle"
+            self._error_text = ""
+            self._pause_pending = False
+            self._vis_rms = 0.0
+            self._vis_bands = (0.0, 0.0, 0.0, 0.0, 0.0)
+
+    def set_error(self, message: str) -> None:
+        with self._lock:
+            self._state = "error"
+            self._error_text = message
+
+    def add_segment_audio(self, session_id: int, seg_idx: int, pcm_48k: np.ndarray) -> None:
+        """Register a newly synthesized 48 kHz mono float32 segment buffer."""
+        pcm = np.ascontiguousarray(pcm_48k, dtype=np.float32)
+        speed_to_prepare = 1.0
+        with self._lock:
+            if session_id != self._session_id:
+                return
+            self._raw_pcm[seg_idx] = pcm
+            speed_to_prepare = self._speed
+            if abs(speed_to_prepare - 1.0) <= 1e-3:
+                if self._state in ("preparing", "buffering") and seg_idx == self._active_seg:
+                    self._state = "playing"
+                    self._fade_gain = 0.0
+            else:
+                self._enqueue_stretch_locked(seg_idx, speed_to_prepare)
+
+    def _enqueue_stretch_locked(self, seg_idx: int, speed: float) -> None:
+        key = (seg_idx, speed)
+        if key in self._stretched_cache or key in self._stretch_inflight:
+            return
+        if seg_idx not in self._raw_pcm:
+            return
+        self._stretch_inflight.add(key)
+        # Prioritize active segment at front of queue
+        if seg_idx == self._active_seg:
+            self._stretch_queue.insert(0, key)
+        else:
+            self._stretch_queue.append(key)
+        self._stretch_event.set()
+
+    def _stretch_worker(self) -> None:
+        while not self._stretch_stop.is_set():
+            self._stretch_event.wait(timeout=0.2)
+            self._stretch_event.clear()
+            while not self._stretch_stop.is_set():
+                with self._lock:
+                    if not self._stretch_queue:
+                        break
+                    seg_idx, speed = self._stretch_queue.pop(0)
+                    session_id = self._session_id
+                    raw = self._raw_pcm.get(seg_idx)
+                    if raw is None:
+                        self._stretch_inflight.discard((seg_idx, speed))
+                        continue
+                try:
+                    if abs(speed - 1.0) <= 1e-3:
+                        stretched = raw
+                    else:
+                        out = pedalboard.time_stretch(
+                            raw[None, :],
+                            self.sample_rate,
+                            stretch_factor=float(speed),
+                            high_quality=False,
+                            preserve_formants=True,
+                        )
+                        stretched = np.ascontiguousarray(out[0], dtype=np.float32)
+                except Exception as exc:
+                    log.exception("time_stretch failed (seg=%d, speed=%.2f): %s", seg_idx, speed, exc)
+                    stretched = raw
+                with self._lock:
+                    self._stretch_inflight.discard((seg_idx, speed))
+                    if session_id != self._session_id:
+                        continue
+                    self._stretched_cache[(seg_idx, speed)] = stretched
+                    # Cap cache gently (keep active & nearby items)
+                    if len(self._stretched_cache) > 96:
+                        oldest = next(iter(self._stretched_cache))
+                        if oldest[0] != self._active_seg:
+                            self._stretched_cache.pop(oldest, None)
+                    if (
+                        self._state in ("preparing", "buffering")
+                        and seg_idx == self._active_seg
+                        and abs(speed - self._speed) <= 1e-3
+                    ):
+                        self._state = "playing"
+                        self._fade_gain = 0.0
+
+    def _get_pcm_locked(self, seg_idx: int) -> np.ndarray | None:
+        raw = self._raw_pcm.get(seg_idx)
+        if raw is None:
+            return None
+        if abs(self._speed - 1.0) <= 1e-3:
+            return raw
+        key = (seg_idx, self._speed)
+        cached = self._stretched_cache.get(key)
+        if cached is not None:
+            return cached
+        self._enqueue_stretch_locked(seg_idx, self._speed)
+        return None
+
+    def _audio_callback(self, outdata: np.ndarray, frames: int, _time_info, _status) -> None:
+        out = outdata[:, 0]
+        out.fill(0.0)
+        notify_need: int | None = None
+        notify_done = False
+
+        with self._lock:
+            state = self._state
+            if state != "playing" and not self._pause_pending:
+                self._vis_rms *= 0.72
+                self._vis_bands = tuple(b * 0.72 for b in self._vis_bands)
+                return
+
+            gain = 0.0 if self._muted else self._volume
+            written = 0
+            while written < frames:
+                if self._active_seg >= len(self._segments):
+                    self._state = "finished"
+                    self._pause_pending = False
+                    if not self._finished_emitted:
+                        self._finished_emitted = True
+                        notify_done = True
+                    break
+
+                pcm = self._get_pcm_locked(self._active_seg)
+                if pcm is None:
+                    if self._active_seg not in self._raw_pcm:
+                        notify_need = self._active_seg
+                    self._state = "buffering"
+                    self._pause_pending = False
+                    break
+
+                # Pre-stretch next segment in the background for gapless handoff
+                if self._active_seg + 1 < len(self._segments) and abs(self._speed - 1.0) > 1e-3:
+                    self._enqueue_stretch_locked(self._active_seg + 1, self._speed)
+
+                avail = int(pcm.shape[0]) - self._sample_cursor
+                if avail <= 0:
+                    self._active_seg += 1
+                    self._sample_cursor = 0
+                    continue
+
+                take = min(frames - written, avail)
+                chunk = pcm[self._sample_cursor : self._sample_cursor + take]
+                out[written : written + take] = chunk
+                self._sample_cursor += take
+                written += take
+
+            # Tiny 5 ms de-click fade on resume / pause
+            if self._pause_pending:
+                ramp_len = min(frames, 240)
+                ramp = np.linspace(self._fade_gain, 0.0, ramp_len, dtype=np.float32)
+                out[:ramp_len] *= ramp
+                out[ramp_len:] = 0.0
+                self._fade_gain = 0.0
+                self._pause_pending = False
+                self._state = "paused"
+            elif self._fade_gain < 0.999:
+                ramp_len = min(frames, 240)
+                end_g = min(1.0, self._fade_gain + (ramp_len / 240.0))
+                out[:ramp_len] *= np.linspace(self._fade_gain, end_g, ramp_len, dtype=np.float32)
+                self._fade_gain = end_g
+
+            # Compute visualizer telemetry BEFORE applying user volume so creature stays expressive
+            rms = float(np.sqrt(np.mean(out * out))) if out.size else 0.0
+            self._vis_rms = rms
+            if out.shape[0] == self._vis_block.shape[0]:
+                self._vis_block[:] = out
+                spec = np.abs(np.fft.rfft(self._vis_block * np.hanning(1024).astype(np.float32)))
+                # 5 perceptual frequency bands spanning speech range (~80 Hz – 8 kHz)
+                b_edges = (2, 7, 16, 36, 80, 175)
+                bands = []
+                for i in range(5):
+                    seg = spec[b_edges[i] : b_edges[i + 1]]
+                    val = float(np.mean(seg)) / 26.0 if seg.size else 0.0
+                    bands.append(min(1.0, val))
+                self._vis_bands = tuple(bands)
+
+            out *= gain
+
+        if notify_need is not None and self._on_need_segment is not None:
+            self._on_need_segment(notify_need)
+        if notify_done and self._on_finished is not None:
+            self._on_finished()
+
+    def pause(self) -> None:
+        with self._lock:
+            if self._state == "playing" and not self._pause_pending:
+                self._pause_pending = True
+            elif self._state == "buffering":
+                self._state = "paused"
+
+    def resume(self) -> None:
+        with self._lock:
+            if self._pause_pending:
+                self._pause_pending = False
+                self._state = "playing"
+            elif self._state == "paused":
+                if self._active_seg >= len(self._segments):
+                    self._active_seg = 0
+                    self._sample_cursor = 0
+                    self._finished_emitted = False
+                self._fade_gain = 0.0
+                self._pause_pending = False
+                self._state = "playing"
+            elif self._state == "finished":
+                self._active_seg = 0
+                self._sample_cursor = 0
+                self._finished_emitted = False
+                self._fade_gain = 0.0
+                self._state = "playing"
+
+    def toggle_pause(self) -> str:
+        with self._lock:
+            if self._pause_pending:
+                self._pause_pending = False
+                self._state = "playing"
+                return "playing"
+            if self._state == "playing":
+                self._pause_pending = True
+                return "paused"
+            if self._state in ("paused", "finished"):
+                if self._state == "finished":
+                    self._active_seg = 0
+                    self._sample_cursor = 0
+                    self._finished_emitted = False
+                self._fade_gain = 0.0
+                self._pause_pending = False
+                self._state = "playing"
+                return "playing"
+            return self._state
+
+    def set_volume(self, volume: float) -> None:
+        with self._lock:
+            self._volume = max(0.0, min(1.0, float(volume)))
+
+    def set_muted(self, muted: bool) -> None:
+        with self._lock:
+            self._muted = bool(muted)
+
+    def set_speed(self, speed: float) -> None:
+        new_speed = round(max(0.5, min(2.5, float(speed))), 2)
+        with self._lock:
+            if abs(new_speed - self._speed) <= 1e-3:
+                return
+            # Preserve exact fractional position inside the active segment
+            old_pcm = (
+                self._raw_pcm.get(self._active_seg)
+                if abs(self._speed - 1.0) <= 1e-3
+                else self._stretched_cache.get((self._active_seg, self._speed))
+            )
+            ratio = 0.0
+            if old_pcm is not None and old_pcm.shape[0] > 0:
+                ratio = max(0.0, min(1.0, self._sample_cursor / float(old_pcm.shape[0])))
+            elif self._active_seg in self._raw_pcm:
+                raw_len = self._raw_pcm[self._active_seg].shape[0]
+                est_len = max(1.0, raw_len / self._speed)
+                ratio = max(0.0, min(1.0, self._sample_cursor / est_len))
+
+            self._speed = new_speed
+            if self._active_seg in self._raw_pcm:
+                raw_len = self._raw_pcm[self._active_seg].shape[0]
+                new_len = int(round(raw_len / new_speed)) if abs(new_speed - 1.0) > 1e-3 else raw_len
+                self._sample_cursor = int(round(ratio * max(0, new_len - 1)))
+                if abs(new_speed - 1.0) > 1e-3:
+                    self._enqueue_stretch_locked(self._active_seg, new_speed)
+                    if self._active_seg + 1 < len(self._segments):
+                        self._enqueue_stretch_locked(self._active_seg + 1, new_speed)
+                    if self._state == "playing" and (self._active_seg, new_speed) not in self._stretched_cache:
+                        self._state = "buffering"
+
+    def seek_to_time(self, target_s: float) -> None:
+        """Seek to a timestamp (in displayed/speed-adjusted seconds)."""
+        need_seg: int | None = None
+        with self._lock:
+            if not self._segments:
+                return
+            speed = self._speed
+            clamped = max(0.0, target_s)
+            acc = 0.0
+            chosen_idx = len(self._segments) - 1
+            local_base_s = 0.0
+            for seg in self._segments:
+                seg_disp_dur = seg.duration_s / speed
+                if clamped <= acc + seg_disp_dur or seg.index == len(self._segments) - 1:
+                    chosen_idx = seg.index
+                    frac = (clamped - acc) / max(seg_disp_dur, 1e-6)
+                    local_base_s = max(0.0, min(1.0, frac)) * seg.duration_s
+                    break
+                acc += seg_disp_dur
+            need_seg = self._jump_locked(chosen_idx, local_base_s)
+        if need_seg is not None and self._on_need_segment is not None:
+            self._on_need_segment(need_seg)
+
+    def seek_to_fraction(self, frac: float) -> None:
+        with self._lock:
+            if not self._segments:
+                return
+            total_s = sum(seg.duration_s for seg in self._segments) / self._speed
+        self.seek_to_time(max(0.0, min(1.0, frac)) * total_s)
+
+    def seek_to_word(self, seg_idx: int, word_idx: int) -> None:
+        need_seg: int | None = None
+        with self._lock:
+            if not (0 <= seg_idx < len(self._segments)):
+                return
+            seg = self._segments[seg_idx]
+            if 0 <= word_idx < len(seg.words):
+                local_base_s = seg.words[word_idx].start_s
+            else:
+                local_base_s = 0.0
+            need_seg = self._jump_locked(seg_idx, local_base_s)
+        if need_seg is not None and self._on_need_segment is not None:
+            self._on_need_segment(need_seg)
+
+    def _jump_locked(self, seg_idx: int, local_base_s: float) -> int | None:
+        self._active_seg = seg_idx
+        self._finished_emitted = False
+        self._pause_pending = False
+        self._fade_gain = 0.0
+        target_ratio = local_base_s / max(self._segments[seg_idx].duration_s, 1e-6)
+        pcm = self._get_pcm_locked(seg_idx)
+        if pcm is not None:
+            self._sample_cursor = int(max(0, min(pcm.shape[0] - 1, round(target_ratio * pcm.shape[0]))))
+            if self._state != "paused":
+                self._state = "playing"
+            return None
+        est_len = int(round((self._segments[seg_idx].duration_s / self._speed) * self.sample_rate))
+        self._sample_cursor = int(max(0, round(target_ratio * est_len)))
+        if self._state != "paused":
+            self._state = "buffering"
+        if seg_idx not in self._raw_pcm:
+            return seg_idx
+        return None
+
+    def get_visualizer_frame(self) -> tuple[float, tuple[float, ...]]:
+        with self._lock:
+            return self._vis_rms, self._vis_bands
+
+    def get_timeline(self) -> dict:
+        """Return a consistent snapshot of playback timeline, buffering, and active word."""
+        with self._lock:
+            segs = self._segments
+            speed = self._speed
+            state = self._state
+            err = self._error_text
+            if not segs:
+                return {
+                    "state": state,
+                    "error": err,
+                    "elapsed_s": 0.0,
+                    "total_s": 0.0,
+                    "is_exact": True,
+                    "progress": 0.0,
+                    "buffered_frac": 0.0,
+                    "active_seg": -1,
+                    "active_word": -1,
+                    "speed": speed,
+                    "volume": self._volume,
+                    "muted": self._muted,
+                }
+
+            total_base_s = sum(s.duration_s for s in segs)
+            is_exact = all(s.actual_duration_s is not None for s in segs)
+            total_s = total_base_s / speed
+
+            # Contiguous buffered fraction from index 0 (and total ready fraction for visual)
+            ready_base_s = sum(s.duration_s for s in segs if s.index in self._raw_pcm)
+            buffered_frac = ready_base_s / max(total_base_s, 1e-6)
+
+            active_seg = min(self._active_seg, len(segs) - 1)
+            elapsed_base_s = sum(s.duration_s for s in segs[:active_seg])
+            seg = segs[active_seg]
+            local_base_s = 0.0
+
+            if state == "finished":
+                elapsed_base_s = total_base_s
+                local_base_s = seg.duration_s
+            else:
+                pcm = (
+                    self._raw_pcm.get(active_seg)
+                    if abs(speed - 1.0) <= 1e-3
+                    else self._stretched_cache.get((active_seg, speed))
+                )
+                if pcm is not None and pcm.shape[0] > 0:
+                    frac = max(0.0, min(1.0, self._sample_cursor / float(pcm.shape[0])))
+                    local_base_s = frac * seg.duration_s
+                else:
+                    local_base_s = (self._sample_cursor / float(self.sample_rate)) * speed
+                elapsed_base_s += local_base_s
+
+            elapsed_s = min(total_s, elapsed_base_s / speed)
+            progress = elapsed_s / max(total_s, 1e-6)
+
+            active_word = 0
+            for idx, w in enumerate(seg.words):
+                if local_base_s >= w.start_s:
+                    active_word = idx
+                else:
+                    break
+
+            return {
+                "state": state,
+                "error": err,
+                "elapsed_s": elapsed_s,
+                "total_s": total_s,
+                "is_exact": is_exact,
+                "progress": max(0.0, min(1.0, progress)),
+                "buffered_frac": max(0.0, min(1.0, buffered_frac)),
+                "active_seg": active_seg,
+                "active_word": active_word,
+                "speed": speed,
+                "volume": self._volume,
+                "muted": self._muted,
+            }
+
+    def close(self) -> None:
+        self.stop()
+        self._stretch_stop.set()
+        self._stretch_event.set()
+        if self._stream is not None:
+            try:
+                self._stream.stop()
+                self._stream.close()
+            except Exception:
+                pass
+            self._stream = None
+        if self._stretch_thread.is_alive():
+            self._stretch_thread.join(timeout=1.0)

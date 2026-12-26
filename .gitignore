@@ -1,0 +1,26 @@
+# Python & virtualenvs
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# Local user config, logs, and personal voice references
+settings.json
+velvi/settings.json
+*.log
+*.log.*
+*.wav
+*.wave
+
+# Downloaded models
+velvet_models/
+models/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

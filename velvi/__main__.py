@@ -1,0 +1,59 @@
+"""Velvi application entry point."""
+
+from __future__ import annotations
+
+import logging
+from logging.handlers import RotatingFileHandler
+import signal
+import sys
+
+from PySide6.QtWidgets import QApplication
+
+from .config import LOG_PATH
+from .controller import ReaderController
+from .win_hooks import SingleInstanceGuard
+
+
+def _configure_logging() -> None:
+    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    root_log = logging.getLogger("velvi")
+    if root_log.handlers:
+        return
+    root_log.setLevel(logging.INFO)
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    fh = RotatingFileHandler(str(LOG_PATH), maxBytes=1_000_000, backupCount=2, encoding="utf-8")
+    fh.setFormatter(fmt)
+    root_log.addHandler(fh)
+    if sys.stderr is not None:
+        sh = logging.StreamHandler(sys.stderr)
+        sh.setFormatter(fmt)
+        root_log.addHandler(sh)
+
+
+def main() -> int:
+    _configure_logging()
+    log = logging.getLogger("velvi")
+
+    guard = SingleInstanceGuard()
+    if not guard.acquire():
+        log.info("Velvi is already running; exiting duplicate instance.")
+        return 0
+
+    app = QApplication(sys.argv)
+    app.setApplicationName("Velvi")
+    app.setQuitOnLastWindowClosed(False)
+
+    controller = ReaderController(app)
+    controller.start()
+
+    # Allow clean Ctrl+C shutdown when run from terminal
+    signal.signal(signal.SIGINT, lambda *_: controller.shutdown())
+
+    try:
+        return app.exec()
+    finally:
+        guard.release()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
