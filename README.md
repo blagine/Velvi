@@ -21,9 +21,9 @@ Windows 10 &amp; 11 · 48 kHz speech · Offline reading after setup
 
 </div>
 
-https://github.com/user-attachments/assets/6e942236-ce4f-4365-8e09-040704af7cfb
+https://github.com/user-attachments/assets/0253a45c-cfc5-42db-a9a5-f13056dc9998
 
-<p align="center"><a href="https://github.com/blagine/Velvi/releases/download/v1.4.0/velvi-demo.mp4">Download the demo</a> · 6 seconds · 60 fps · <a href="assets/reading.png">Still image</a></p>
+<p align="center"><a href="https://github.com/blagine/Velvi/releases/download/v1.4.0/velvi-demo.mp4">Download the demo</a> · 8 seconds · 60 fps · <a href="assets/reading.png">Still image</a></p>
 
 ## Get started
 
