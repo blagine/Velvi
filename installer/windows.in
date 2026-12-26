@@ -1,0 +1,7 @@
+velvet-tts @ https://github.com/ysharma3501/VelvetVoice/archive/5207936520146cd2501cfb238fc994652a57f8fc.zip
+miocodec @ https://github.com/Aratako/MioCodec/archive/f41765d4d6f48649461fbb0c67add80169ce0f00.zip
+vocos @ https://github.com/langtech-bsc/vocos/archive/451e522f7a11c3652c9522f63ea6780736d93de0.zip
+torch @ https://download.pytorch.org/whl/cpu/torch-2.11.0%2Bcpu-cp312-cp312-win_amd64.whl
+torchaudio @ https://download.pytorch.org/whl/cpu/torchaudio-2.11.0%2Bcpu-cp312-cp312-win_amd64.whl
+pocket-tts==4.0.1
+llama-cpp-python @ https://github.com/JamePeng/llama-cpp-python/releases/download/v0.4.12-vulkan-win-20261225/llama_cpp_python-0.4.12%2Bvulkan-cp312-cp312-win_amd64.whl

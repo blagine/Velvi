@@ -21,6 +21,7 @@ from .screen_locator import (
     locate_segments_in_image,
     send_smooth_scroll,
 )
+from .scroll_tracker import ScrollTracker
 from .startup import set_startup_enabled
 from .text_capture import capture_selected_text
 from .text_segments import TextSegment, segment_text
@@ -52,7 +53,7 @@ class ReaderController(QObject):
     _sig_playback_finished = Signal()
     _sig_scroll_activity = Signal()
     _sig_word_click_seek = Signal(int, int)
-    _sig_locate_done = Signal(int, int, object)  # (session_id, locate_seq, LocateResult)
+    _sig_locate_done = Signal(int, int, object)  # (session_id, locate_seq, (result, tracker))
 
     def __init__(self, app: QApplication, parent=None):
         super().__init__(parent)
@@ -85,7 +86,6 @@ class ReaderController(QObject):
         # Pre-capture & in-place highlight tracking
         self._pending_host_hwnd: int = 0
         self._pending_cursor: QPointF | None = None
-        self._pending_capture = None  # (raw, w, h, host_rect, dpr, phys_origin)
         self._host_hwnd: int = 0
         self._host_rect: QRectF | None = None
         self._word_rects_logical: dict[tuple[int, int], QRectF] = {}
@@ -95,6 +95,11 @@ class ReaderController(QObject):
         self._last_auto_scroll_ts: float = 0.0
         self._fruitless_auto_scrolls: int = 0
         self._locating: bool = False
+        self._tracker: ScrollTracker | None = None
+        self._check_motion_at = 0.0
+        self._scroll_origin: ScrollTracker | None = None
+        self._retry_empty = 0
+        self._auto_reference = None
         self._last_tick_ts: float = time.monotonic()
 
         # Thread-safe physical-pixel hit-test snapshot for instant WM_LBUTTONDOWN click-to-seek
@@ -233,31 +238,29 @@ class ReaderController(QObject):
             return
         if self._capturing:
             return
+        if not self.engine.ready:
+            self.tray.set_status("loading", "Still warming up engine…")
+            return
         self._capturing = True
-
-        # Snapshot foreground window & pixels on the Qt main thread BEFORE selection capture
         self._pending_host_hwnd = get_foreground_root_hwnd()
         self._pending_cursor = QPointF(QCursor.pos())
-        self._pending_capture = None
-        if self.settings.follow_style == "on_screen" and self._pending_host_hwnd:
-            try:
-                self._pending_capture = capture_window_image(self._pending_host_hwnd)
-            except Exception as exc:
-                log.debug("Initial window capture skipped: %s", exc)
+        source = self._pending_host_hwnd
 
         def capture_worker() -> None:
+            text = ""
             try:
-                text = capture_selected_text()
+                text = capture_selected_text(source)
+            except Exception:
+                log.exception("Selection capture failed")
             finally:
-                self._capturing = False
-            self._sig_captured_text.emit(text)
+                self._sig_captured_text.emit(text)
 
         threading.Thread(target=capture_worker, name="VelviCapture", daemon=True).start()
 
     def _on_text_captured(self, text: str) -> None:
+        self._capturing = False
         if not text or not text.strip():
             log.debug("Read trigger pressed with no selected text; ignoring.")
-            self._pending_capture = None
             return
         self.start_reading(text, is_sample=False)
 
@@ -286,9 +289,10 @@ class ReaderController(QObject):
                 self._flat_index_map[(s.index, wi)] = fi
                 fi += 1
 
-        self._word_rects_logical.clear()
-        self._min_flat_idx = None
-        self._max_flat_idx = None
+        self._reset_mapping()
+        self._auto_reference = None
+        self._retry_empty = 0
+        self._last_auto_scroll_ts = 0.0
         self._manual_scroll_until = 0.0
         self._fruitless_auto_scrolls = 0
         self._clear_hit_snapshot()
@@ -307,8 +311,6 @@ class ReaderController(QObject):
 
         self._host_hwnd = 0 if is_sample else self._pending_host_hwnd
         self._host_rect = None
-        pre_cap = None if is_sample else self._pending_capture
-        self._pending_capture = None
 
         if self.settings.highlight_mode == "off":
             self.inplace_overlay.hide()
@@ -316,12 +318,10 @@ class ReaderController(QObject):
         elif self.settings.follow_style == "on_screen" and not is_sample and self._host_hwnd:
             self.popup_overlay.hide()
             self.inplace_overlay.clear_rects()
-            self.inplace_overlay.set_active(self.settings.highlight_mode, 0, 0)
+            self.inplace_overlay.set_active(self.settings.highlight_mode, 0, -1)
             self.inplace_overlay.show()
-            if pre_cap is not None:
-                self._start_locate_job(sid, pre_cap, cursor_hint=self._pending_cursor, expected_flat_idx=0)
-            else:
-                self._trigger_relocate()
+            # Let the source repaint the cleared selection before taking OCR pixels.
+            self._relocate_timer.start(60)
         else:
             self.inplace_overlay.hide()
             self.popup_overlay.place_near_blob(self.blob, self.settings.reader_rect)
@@ -353,8 +353,7 @@ class ReaderController(QObject):
         self._ui_timer.stop()
         self._active_segments = []
         self._flat_index_map.clear()
-        self._word_rects_logical.clear()
-        self._clear_hit_snapshot()
+        self._reset_mapping()
         self.blob.hide()
         self.inplace_overlay.clear_rects()
         self.inplace_overlay.hide()
@@ -386,7 +385,9 @@ class ReaderController(QObject):
         screen = QGuiApplication.screenAt(self.blob.geometry().center()) or QGuiApplication.primaryScreen()
         dpr = float(screen.devicePixelRatio() or 1.0)
         bg = self.blob.geometry()
-        blob_phys = (bg.x() * dpr, bg.y() * dpr, bg.width() * dpr, bg.height() * dpr)
+        origin = screen.geometry().topLeft()
+        blob_phys = (origin.x() + (bg.x() - origin.x()) * dpr,
+                     origin.y() + (bg.y() - origin.y()) * dpr, bg.width() * dpr, bg.height() * dpr)
         settings_open = bool(self._settings_dlg is not None and self._settings_dlg.isVisible())
 
         with self._hit_lock:
@@ -421,15 +422,52 @@ class ReaderController(QObject):
                 return (si, wi)
         return None
 
-    def _on_manual_scroll(self) -> None:
-        if not self._ui_active or self.settings.follow_style != "on_screen":
-            return
-        self._manual_scroll_until = time.monotonic() + 4.0
-        self._fruitless_auto_scrolls = 0
+    def _reset_mapping(self) -> None:
+        self._locate_seq += 1
+        self._locating = False
+        self._tracker = None
+        self._scroll_origin = None
+        self._relocate_timer.stop()
         self._word_rects_logical.clear()
+        self._min_flat_idx = self._max_flat_idx = None
         self._clear_hit_snapshot()
         self.inplace_overlay.clear_rects()
+
+    def _scroll_started(self) -> None:
+        # Hide both the spoken word and hover outline. A previous lock is
+        # only a hint for matching duplicate passages after scrolling stops.
+        origin = self._tracker or self._scroll_origin
+        self._reset_mapping()
+        self._scroll_origin = origin
+        self._retry_empty = 0
         self._relocate_timer.start(180)
+
+    def _on_manual_scroll(self) -> None:
+        if (not self._ui_active or self.settings.follow_style != "on_screen"
+                or self.settings.highlight_mode == "off" or get_foreground_root_hwnd() != self._host_hwnd):
+            return
+        now = time.monotonic()
+        self._manual_scroll_until = now + 4.0
+        self._fruitless_auto_scrolls = 0
+        self._auto_reference = None
+        self._scroll_started()
+
+    def _check_motion(self, now: float) -> None:
+        tracker = self._tracker
+        if tracker is None or now < self._check_motion_at:
+            return
+        # Also detect unhooked movement such as a scrollbar drag.
+        self._check_motion_at = now + 0.15
+        capture = capture_window_image(self._host_hwnd)
+        if not capture or tracker.measure(capture) != 0:
+            self._on_manual_scroll()
+
+    def _apply_mapping(self, res: LocateResult) -> None:
+        self._word_rects_logical = dict(res.word_rects)
+        self._min_flat_idx = res.min_flat_idx
+        self._max_flat_idx = res.max_flat_idx
+        self.inplace_overlay.set_word_rects(res.word_rects, res.host_rect)
+        self._update_hit_snapshot(res.word_rects_phys)
 
     def _trigger_relocate(self) -> None:
         if (
@@ -437,15 +475,35 @@ class ReaderController(QObject):
             or self.settings.follow_style != "on_screen"
             or self.settings.highlight_mode == "off"
             or not self._host_hwnd
+            or self._locating
+            or self._relocate_timer.isActive()
             or not is_window_valid_and_visible(self._host_hwnd)
         ):
+            return
+        if get_foreground_root_hwnd() != self._host_hwnd:
+            if self.inplace_overlay.isVisible():
+                self._relocate_timer.start(250)
             return
         snap = self.player.get_timeline()
         expected_flat = self._flat_index_map.get((snap["active_seg"], snap["active_word"]))
         cap = capture_window_image(self._host_hwnd)
         if cap is None:
+            self._relocate_timer.start(350)
             return
-        self._start_locate_job(self._session_counter, cap, cursor_hint=None, expected_flat_idx=expected_flat)
+        hint = self._pending_cursor
+        self._pending_cursor = None
+        if self._scroll_origin:
+            origin = self._scroll_origin
+            dy = origin.measure(cap)
+            if dy is not None:
+                previous = origin.translated(dy).word_rects
+                key = (snap["active_seg"], snap["active_word"])
+                anchor = previous.get(key) or next(iter(previous.values()), None)
+                if anchor is not None:
+                    hint = anchor.center()
+        self._start_locate_job(
+            self._session_counter, cap, cursor_hint=hint, expected_flat_idx=expected_flat,
+        )
 
     def _start_locate_job(
         self,
@@ -458,6 +516,7 @@ class ReaderController(QObject):
         seq = self._locate_seq
         self._locating = True
         raw, img_w, img_h, host_rect, dpr, phys_origin = cap_tuple
+        self._host_rect = QRectF(host_rect)
         segs = list(self._active_segments)
 
         def worker() -> None:
@@ -473,31 +532,50 @@ class ReaderController(QObject):
                     cursor_hint=cursor_hint,
                     expected_flat_idx=expected_flat_idx,
                 )
+                tracker = ScrollTracker(res, cap_tuple) if res.word_rects else None
             except Exception as exc:
                 log.warning("Screen word locate failed: %s", exc)
                 res = LocateResult({}, {}, None, None, host_rect, 0.0)
-            self._sig_locate_done.emit(session_id, seq, res)
+                tracker = None
+            self._sig_locate_done.emit(session_id, seq, (res, tracker))
 
         threading.Thread(target=worker, name="VelviLocate", daemon=True).start()
 
-    def _on_locate_done(self, session_id: int, seq: int, res: LocateResult) -> None:
+    def _on_locate_done(self, session_id: int, seq: int, payload: tuple[LocateResult, ScrollTracker | None]) -> None:
         if session_id != self._session_counter or seq != self._locate_seq or not self._ui_active:
             return
         self._locating = False
         if self.settings.follow_style != "on_screen" or self.settings.highlight_mode == "off":
             return
 
-        self._host_rect = QRectF(res.host_rect)
-        self._word_rects_logical = dict(res.word_rects)
-        self._min_flat_idx = res.min_flat_idx
-        self._max_flat_idx = res.max_flat_idx
+        if get_foreground_root_hwnd() != self._host_hwnd:
+            self._relocate_timer.start(250)
+            return
 
-        if res.word_rects:
-            self._fruitless_auto_scrolls = 0
-            self.inplace_overlay.set_word_rects(res.word_rects, res.host_rect)
+        res, tracker = payload
+        self._tracker = tracker if tracker and tracker.samples else None
+        if res.word_rects and self._tracker:
+            # Inertial motion can outlast wheel input. Never draw translated
+            # boxes or enable click-to-seek until a fresh frame agrees with OCR.
+            cap = capture_window_image(self._host_hwnd)
+            if not cap or self._tracker.measure(cap) != 0:
+                self._scroll_started()
+                return
+            self._scroll_origin = None
+            self._check_motion_at = time.monotonic() + 0.15
+            self._retry_empty = 0
+            if self._auto_reference:
+                # Count actual progress, not another successful read of the
+                # very same page at the end of a document.
+                common = self._auto_reference.keys() & res.word_rects.keys()
+                if not common or any(abs(self._auto_reference[k].y() - res.word_rects[k].y()) > 5 for k in common):
+                    self._fruitless_auto_scrolls = 0
+                self._auto_reference = None
+            snap = self.player.get_timeline()
+            self.inplace_overlay.set_active(self.settings.highlight_mode, snap["active_seg"], snap["active_word"])
+            self._apply_mapping(res)
             if not self.inplace_overlay.isVisible():
                 self.inplace_overlay.show()
-            self._update_hit_snapshot(res.word_rects_phys)
             log.info(
                 "In-place highlight locked %d words in %.0f ms (flat=[%s..%s]).",
                 len(res.word_rects),
@@ -506,8 +584,10 @@ class ReaderController(QObject):
                 res.max_flat_idx,
             )
         else:
-            self.inplace_overlay.clear_rects()
-            self._update_hit_snapshot({})
+            self._reset_mapping()
+            if self._retry_empty < 2:
+                self._retry_empty += 1
+                self._relocate_timer.start(350)
 
     # ---------------- Synthesis & playback callbacks ----------------
 
@@ -562,7 +642,7 @@ class ReaderController(QObject):
         if self.settings.highlight_mode == "off":
             self.inplace_overlay.hide()
             self.popup_overlay.hide()
-            self._clear_hit_snapshot()
+            self._reset_mapping()
         elif self.settings.follow_style == "on_screen" and self._host_hwnd:
             self.popup_overlay.hide()
             if not self.inplace_overlay.isVisible():
@@ -573,7 +653,7 @@ class ReaderController(QObject):
                 self._update_hit_snapshot()
         else:
             self.inplace_overlay.hide()
-            self._clear_hit_snapshot()
+            self._reset_mapping()
             if not self.popup_overlay.isVisible():
                 self.popup_overlay.place_near_blob(self.blob, self.settings.reader_rect)
                 self.popup_overlay.show()
@@ -780,7 +860,7 @@ class ReaderController(QObject):
         if not host_visible:
             if self.inplace_overlay.isVisible():
                 self.inplace_overlay.hide()
-            self._clear_hit_snapshot()
+                self._reset_mapping()
             return
 
         if not self.inplace_overlay.isVisible():
@@ -798,10 +878,11 @@ class ReaderController(QObject):
                 or abs(new_rect.height() - self._host_rect.height()) > 3
             ):
                 self._host_rect = new_rect
-                self._word_rects_logical.clear()
-                self._clear_hit_snapshot()
-                self.inplace_overlay.clear_rects()
-                self._relocate_timer.start(180)
+                self._reset_mapping()
+                self._relocate_timer.start(120)
+
+        if fg == self._host_hwnd:
+            self._check_motion(now)
 
         active_seg = snap["active_seg"]
         active_word = snap["active_word"]
@@ -824,10 +905,13 @@ class ReaderController(QObject):
             and snap["state"] == "playing"
             and fg == self._host_hwnd
             and not self._locating
+            and not self._relocate_timer.isActive()
+            and not self.blob.geometry().contains(cursor.toPoint())
+            and active_word >= 0
             and now >= self._manual_scroll_until
             and now - self._last_auto_scroll_ts >= 0.50
             and self._host_rect is not None
-            and self._fruitless_auto_scrolls < 4
+            and self._fruitless_auto_scrolls < 2
         ):
             active_flat = self._flat_index_map.get((active_seg, active_word))
             delta = 0
@@ -837,16 +921,16 @@ class ReaderController(QObject):
                 delta = -240  # Scroll DOWN
             else:
                 ar = self._word_rects_logical.get((active_seg, active_word))
-                if ar is not None and ar.bottom() > self._host_rect.bottom() - self._host_rect.height() * 0.14:
-                    delta = -240
+                if (ar is not None and self._max_flat_idx is not None
+                        and self._max_flat_idx < len(self._flat_index_map) - 1
+                        and ar.bottom() > self._host_rect.bottom() - self._host_rect.height() * 0.14):
+                    delta = -120
             if delta != 0:
                 if send_smooth_scroll(self._host_hwnd, self._host_rect, delta, cursor):
                     self._last_auto_scroll_ts = now
                     self._fruitless_auto_scrolls += 1
-                    self._word_rects_logical.clear()
-                    self._clear_hit_snapshot()
-                    self.inplace_overlay.clear_rects()
-                    self._relocate_timer.start(220)
+                    self._auto_reference = dict(self._word_rects_logical)
+                    self._scroll_started()
 
     # ---------------- Shutdown ----------------
 

@@ -360,6 +360,19 @@ def test_velvet_engine_hybrid_gpu_norm_cpu_48k_lavasr():
         assert "forty eight" in segs[0].normalized_text.lower() or "48" in segs[0].normalized_text
         assert segs[0].actual_duration_s is not None
 
+        if engine.aligner is not None:
+            # Known onsets: repeat the same spoken clip at uneven intervals.
+            clip = engine.synthesize_sentence("Wait.")
+            active = np.flatnonzero(np.abs(clip) > np.max(np.abs(clip)) * 0.045)
+            clip = clip[active[0]:active[-1] + 1]
+            gap = np.zeros(SAMPLE_RATE // 5, np.float32)
+            speech = np.concatenate([gap, clip, gap, clip, np.tile(gap, 6), clip, gap])
+            repeat = segment_text("Wait wait wait.")[0]
+            align_words_to_audio(repeat, speech)
+            assert engine.aligner.align(repeat, speech, SAMPLE_RATE)
+            expected = (2 * len(clip) + 8 * len(gap)) / SAMPLE_RATE
+            assert repeat.words[2].start_s == pytest.approx(expected, abs=0.16)
+
         # Verify clean cancellation on second session
         segs2 = segment_text("First cancel check. Second cancel check. Third cancel check. Fourth cancel check.")
         rec2: list[int] = []

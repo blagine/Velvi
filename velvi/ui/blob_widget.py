@@ -12,11 +12,9 @@ from PySide6.QtGui import (
     QFont,
     QFontMetricsF,
     QGuiApplication,
-    QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
-    QRadialGradient,
 )
 from PySide6.QtWidgets import QWidget
 
@@ -36,34 +34,15 @@ def _format_speed(speed: float) -> str:
     return f"{rounded:.2f}x"
 
 
-def _ease_out_cubic(t: float) -> float:
-    t = max(0.0, min(1.0, t))
-    return 1.0 - (1.0 - t) ** 3
+def _smooth(t: float, start: float, end: float) -> float:
+    u = max(0.0, min(1.0, (t - start) / (end - start)))
+    return u * u * (3.0 - 2.0 * u)
 
 
 def _ease_out_back(t: float, s: float = 1.45) -> float:
     t = max(0.0, min(1.0, t))
     u = t - 1.0
     return 1.0 + u * u * ((s + 1.0) * u + s)
-
-
-def _catmull_rom_closed_path(points: list[QPointF]) -> QPainterPath:
-    """Build a silky smooth closed cubic Bezier path through points."""
-    path = QPainterPath()
-    n = len(points)
-    if n < 3:
-        return path
-    path.moveTo(points[0])
-    for i in range(n):
-        p0 = points[(i - 1) % n]
-        p1 = points[i]
-        p2 = points[(i + 1) % n]
-        p3 = points[(i + 2) % n]
-        c1 = QPointF(p1.x() + (p2.x() - p0.x()) / 6.0, p1.y() + (p2.y() - p0.y()) / 6.0)
-        c2 = QPointF(p2.x() - (p3.x() - p1.x()) / 6.0, p2.y() - (p3.y() - p1.y()) / 6.0)
-        path.cubicTo(c1, c2, p2)
-    path.closeSubpath()
-    return path
 
 
 def _hsl_color(h_deg: float, s_pct: float, l_pct: float, alpha: int = 255) -> QColor:
@@ -87,35 +66,56 @@ class BlobWidget(QWidget):
     position_committed = Signal(int, int)
 
     # Fixed logical canvas (transparent empty pixels are click-through on Windows)
-    CANVAS_W = 304
+    CANVAS_W = 338
     CANVAS_H = 404
     BLOB_CX = 216.0
     BLOB_CY = 62.0
     BLOB_R = 26.0
     RING_R = 32.0
-    DISMISS_CX = 181.0
-    DISMISS_CY = 38.0
-    DISMISS_R = 10.5
+    DISMISS_CX = 186.0
+    DISMISS_CY = 33.5
+    DISMISS_R = 8.75
     SETTINGS_CX = 176.0
-    SETTINGS_CY = 66.0
-    SETTINGS_R = 10.5
-    BTN_R = 20.5
+    SETTINGS_CY = 56.5
+    SETTINGS_R = 8.75
+    BTN_R = 20.0
     BTN_START_Y = 120.0
     BTN_STEP_Y = 52.0  # 5 buttons: 120, 172, 224, 276, 328
-    TRACK_X = 254.0
+    TRACK_X = 255.0
+    TRACK_HALF_WIDTH = 5.8
     TRACK_TOP_Y = 62.0
-    TRACK_BOT_Y = 346.0
-    SLIDER_W = 118.0
-    SLIDER_GAP = 14.0
-    SLIDER_H = 10.0
+    TRACK_BOT_Y = 340.0
+    SLIDER_W = 122.0
+    SLIDER_GAP = 10.0
+    SLIDER_H = 11.0
 
-    # Progressively desaturated blue palette down the 5-circle stack
+    # VELVI-011 silhouette with a brighter cyan ramp. Keep the same track
+    # and played colors on the ring, vertical timeline and both sliders.
+    FACE = QColor("#03a0f0")
+    VISUALIZER = QColor("#005fa3")
+    INK = QColor("#064d7d")
+    PLAYED = QColor("#657fe1")
+    TRACK = QColor("#59647c")
+    COMPANION = QColor("#314f68")
     BTN_COLORS = (
-        (201.0, 86.0, 56.0),  # 0: Play / Pause
-        (201.0, 69.0, 64.0),  # 1: Highlight Mode (W / S / Off)
-        (201.0, 53.0, 72.0),  # 2: Auto-Scroll (right above Volume)
-        (201.0, 38.0, 80.0),  # 3: Volume
-        (201.0, 23.0, 87.0),  # 4: Playback Speed
+        (200.09, 99.09, 56.86),  # #24b5fe
+        (199.54, 94.60, 63.73),  # #4bc1fa
+        (199.27, 90.73, 70.39),  # #6fccf8
+        (198.46, 85.25, 76.08),  # #8ed6f6
+        (197.50, 76.60, 81.57),  # #acdff4
+    )
+
+    # Hand-shaped contour in local pixels. Each outer corner has an audio
+    # band assigned to it. The broad valleys keep a solid, uneven core.
+    _EYE_REACH = 6.5
+    _EYE_CONTOUR = (
+        (-12, -11, 1), (-3.1, -7.2, None),
+        (1.7, -12.6, 3), (4.4, -6.1, None),
+        (12, -7.2, 2), (7.6, 0.1, None),
+        (11.7, 11.5, 0), (2.7, 7.2, None),
+        (-2.0, 10.1, 4), (-4.9, 6.4, None),
+        (-12.6, 6.7, 2), (-8.0, 1.0, None),
+        (-11.3, -2.3, 1), (-7.7, -4.1, None),
     )
 
     SPEED_PRESETS = (1.0, 1.25, 1.5, 2.0)
@@ -136,8 +136,7 @@ class BlobWidget(QWidget):
         self._expanded = False
         self._morph_t = 0.0
         self._morph_target = 0.0
-        self._morph_raw = 0.0
-        self._morph_duration = 0.42
+        self._morph_duration = 0.54
         self._last_tick = time.monotonic()
 
         # Hover sliders (Volume = index 3, Speed = index 4)
@@ -146,6 +145,8 @@ class BlobWidget(QWidget):
         self._vol_hover_deadline = 0.0
         self._spd_hover_deadline = 0.0
         self._hovered_btn: int | None = None
+        self._hover_scales = [0.0] * 5
+        self._press_times = [1.0] * 5
         self._hovered_dismiss = False
         self._hovered_settings = False
         self._hovered_blob = False
@@ -176,10 +177,9 @@ class BlobWidget(QWidget):
 
         # Visualizer creature & eye-tracking state
         self._vis_rms = 0.0
-        self._vis_smooth_rms = 0.0
+        self._voice_energy = 0.0
         self._vis_bands = [0.0, 0.0, 0.0, 0.0, 0.0]
         self._eye_offset = QPointF(0.0, 0.0)
-        self._phase = 0.0
 
         # Precompute curve sample count for peel-and-unroll scrubber
         self._curve_samples = 64
@@ -197,9 +197,17 @@ class BlobWidget(QWidget):
     def set_expanded(self, expanded: bool, instant: bool = False) -> None:
         self._expanded = bool(expanded)
         self._morph_target = 1.0 if self._expanded else 0.0
+        if not expanded:
+            self._scrubber_hover_u = None
+            self._vol_hover_deadline = self._spd_hover_deadline = 0.0
         if instant:
-            self._morph_raw = self._morph_target
+            self._vol_hover_t = self._spd_hover_t = 0.0
+            self._hovered_btn = None
+            self._hover_scales = [0.0] * 5
+            self._press_times = [1.0] * 5
             self._morph_t = self._morph_target
+            if self._state != "playing":
+                self._voice_energy = 0.0
         self.update()
 
     def set_state_snapshot(
@@ -234,7 +242,8 @@ class BlobWidget(QWidget):
         self._vis_rms = max(0.0, min(1.0, vis_rms))
         for i in range(5):
             target = float(vis_bands[i]) if i < len(vis_bands) else 0.0
-            self._vis_bands[i] += (target - self._vis_bands[i]) * 0.35
+            # The highest speech bands carry quieter consonants.
+            self._vis_bands[i] += (math.sqrt(min(1.0, max(0.0, target))) - self._vis_bands[i]) * 0.62
 
     def force_slider_reveal(self, which: str | None, value: float = 1.0) -> None:
         """Helper used by visual previews/tests to force slider open cleanly."""
@@ -253,21 +262,20 @@ class BlobWidget(QWidget):
         if dt is None:
             dt = max(0.001, min(0.05, now - self._last_tick))
         self._last_tick = now
-        self._phase += dt
 
-        # Morph animation (expand/collapse)
-        if abs(self._morph_raw - self._morph_target) > 1e-4:
-            step = dt / self._morph_duration
-            if self._morph_raw < self._morph_target:
-                self._morph_raw = min(self._morph_target, self._morph_raw + step)
-                self._morph_t = _ease_out_cubic(self._morph_raw)
-            else:
-                self._morph_raw = max(self._morph_target, self._morph_raw - step)
-                self._morph_t = 1.0 - _ease_out_cubic(1.0 - self._morph_raw)
+        # All components use the same reversible clock, even on rapid re-clicks.
+        step = dt / self._morph_duration
+        delta = self._morph_target - self._morph_t
+        self._morph_t += max(-step, min(step, delta))
 
-        # Smooth RMS for organic visualizer feel
-        rms_rate = 16.0 if self._vis_rms > self._vis_smooth_rms else 7.0
-        self._vis_smooth_rms += (self._vis_rms - self._vis_smooth_rms) * min(1.0, dt * rms_rate)
+        # Lift quiet syllables above the noise floor. Fast attack catches a
+        # consonant in one frame, slower release bridges adjacent audio blocks.
+        voiced = max(0.0, self._vis_rms - 0.003) if self._state == "playing" else 0.0
+        target = 1.0 - math.exp(-13.0 * voiced)
+        tau = 0.012 if target > self._voice_energy else 0.047
+        self._voice_energy += (target - self._voice_energy) * (1 - math.exp(-dt / tau))
+        if self._voice_energy < 0.015:
+            self._voice_energy = 0.0
 
         # Eye tracking toward mouse cursor
         if cursor_global is None:
@@ -276,23 +284,32 @@ class BlobWidget(QWidget):
         dx = cursor_global.x() - blob_global.x()
         dy = cursor_global.y() - blob_global.y()
         dist = math.hypot(dx, dy)
-        max_offset = 7.5
+        max_offset = self._EYE_REACH
         if dist > 1e-3:
             reach = min(1.0, dist / 180.0)
             target_ox = (dx / dist) * max_offset * reach
             target_oy = (dy / dist) * max_offset * reach
         else:
             target_ox, target_oy = 0.0, 0.0
-        eye_ease = min(1.0, dt * 11.0)
+        eye_ease = 1 - math.exp(-14.0 * dt)
         self._eye_offset = QPointF(
             self._eye_offset.x() + (target_ox - self._eye_offset.x()) * eye_ease,
             self._eye_offset.y() + (target_oy - self._eye_offset.y()) * eye_ease,
         )
 
-        # Update hover slider fade/slide with forgiving grace delay
+        # Ease into hover independently of frame rate. Keep the slider open
+        # while the mouse rests on it, even without a stream of move events.
+        for idx in range(5):
+            target = float(self._expanded and self._hovered_btn == idx)
+            self._hover_scales[idx] += (target - self._hover_scales[idx]) * (1 - math.exp(-23 * dt))
+            self._press_times[idx] = min(1.0, self._press_times[idx] + dt / 0.24)
+
         if self._expanded and self._morph_t > 0.72:
-            vol_open = (self._active_slider == "volume") or (now < self._vol_hover_deadline)
-            spd_open = (self._active_slider == "speed") or (now < self._spd_hover_deadline)
+            local = cursor_global - QPointF(self.pos())
+            vol_open = (self._active_slider == "volume" or now < self._vol_hover_deadline
+                        or (self._vol_hover_t > 0.08 and self._slider_hover_zone(3).contains(local)))
+            spd_open = (self._active_slider == "speed" or now < self._spd_hover_deadline
+                        or (self._spd_hover_t > 0.08 and self._slider_hover_zone(4).contains(local)))
         else:
             vol_open = False
             spd_open = False
@@ -321,8 +338,8 @@ class BlobWidget(QWidget):
         probe = QPointF(x + self.BLOB_CX, y + self.BLOB_CY).toPoint()
         screen = QGuiApplication.screenAt(probe) or QGuiApplication.primaryScreen()
         geo = screen.availableGeometry()
-        min_x = geo.left() - int(self.BLOB_CX - 60)
-        max_x = geo.right() - int(self.BLOB_CX + 62)
+        min_x = geo.left() - int(self._slider_rect(3).left() - 4)
+        max_x = geo.right() - self.CANVAS_W
         min_y = geo.top() - 8
         max_y = geo.bottom() - self.CANVAS_H + 12
         self.move(max(min_x, min(max_x, int(x))), max(min_y, min(max_y, int(y))))
@@ -330,82 +347,72 @@ class BlobWidget(QWidget):
     # ---------------- Geometry helpers (used by painter, hit-tests, and tests) ----------------
 
     def button_center(self, idx: int) -> tuple[QPointF, float, float]:
-        """Return (center, radius, opacity) for control circle idx (0..4) at current morph progress."""
-        raw = self._morph_raw
-        if self._morph_target >= 0.5:
-            # Staggered emergence when expanding
-            delay = idx * 0.075
-            local = max(0.0, min(1.0, (raw - delay) / max(0.001, 1.0 - delay)))
-            eased = _ease_out_back(local, s=1.22)
-        else:
-            # Slightly quicker tucked collapse
-            delay = (4 - idx) * 0.04
-            local = max(0.0, min(1.0, (raw - delay) / max(0.001, 1.0 - delay)))
-            eased = _ease_out_cubic(local)
-
-        target_y = self.BTN_START_Y + idx * self.BTN_STEP_Y
-        cy = self.BLOB_CY + (target_y - self.BLOB_CY) * eased
-        alpha = max(0.0, min(1.0, local * 1.4))
-        radius = self.BTN_R * (0.45 + 0.55 * min(1.05, eased))
-        return QPointF(self.BLOB_CX, cy), radius, alpha
+        """Each control springs into its own slot just behind the rolling edge."""
+        start = 0.415 + idx * 0.068
+        local = (self._morph_t - start) / 0.31
+        spring = _ease_out_back(local, s=1.38)
+        y = self.BTN_START_Y + idx * self.BTN_STEP_Y - 16.0 * (1.0 - spring)
+        return QPointF(self.BLOB_CX, y), self.BTN_R * spring, _smooth(local, 0.0, 0.37)
 
     def scrubber_curve_points(self, t: float | None = None) -> list[QPointF]:
-        """Compute continuous 64-point peel-and-unroll curve from ring (t=0) to vertical scrubber (t=1)."""
+        return self._scrubber_profile(t, self._curve_samples)[0]
+
+    def _scrubber_profile(self, t: float | None, count: int) -> tuple[list[QPointF], list[QPointF]]:
+        """Return the visible centerline and half-width vectors for hit testing and paint."""
         if t is None:
             t = self._morph_t
-        t = max(0.0, min(1.0, t))
-        pts: list[QPointF] = []
-        n = self._curve_samples
-        bulge = math.sin(math.pi * t)
-
-        # Hooked top segment occupies u in [0, 0.17], vertical scrubber occupies [0.17, 1.0]
-        hook_end = 0.17
-        for i in range(n):
-            u = i / float(n - 1)
-
-            # t=0: circular playhead starting near 12 o'clock sweeping clockwise 352 deg
-            angle_deg = -86.0 + u * 352.0
-            rad = math.radians(angle_deg)
-            cx0 = self.BLOB_CX + self.RING_R * math.cos(rad)
-            cy0 = self.BLOB_CY + self.RING_R * math.sin(rad)
-
-            # t=1: rounded top hook wrapping right side of blob, descending straight beside all 5 circles
-            if u <= hook_end:
-                v = u / hook_end
-                # Quarter-ellipse arc from top-right of blob down to TRACK_X at BLOB_CY
-                ang = math.radians(-82.0 + v * 82.0)
-                rx = self.TRACK_X - self.BLOB_CX
-                ry = self.RING_R + 2.0
-                cx1 = self.BLOB_CX + rx * math.cos(ang) * 0.995
-                cy1 = self.BLOB_CY + ry * math.sin(ang)
+        # The two ends start together at twelve. The trailing end sweeps
+        # clockwise through the bottom and left to the final tapered tip.
+        # The leading end follows until three, then travels down the tangent.
+        radius = self.TRACK_X - self.BLOB_CX
+        height = self.TRACK_BOT_Y - self.TRACK_TOP_Y
+        turn = _smooth(t, 0, 0.885)
+        sweep = (math.tau - 0.28) * (1 - (1 - turn) ** 1.66)
+        start = -math.pi / 2 + sweep
+        travel = (math.pi / 2 + height / radius) * _smooth(t, 0, 0.90) ** 1.30
+        # Keep the seam closed until the upper-right quadrant.
+        lead = start + (travel - sweep) * _smooth(t, 0.08, 0.21)
+        end = min(lead, 0.0)
+        straight = max(0.0, lead) * radius
+        spread = _smooth(t, 0, 0.32)
+        bend = self.RING_R + (radius - self.RING_R) * spread
+        half = 1.7 + 2.1 * spread + (self.TRACK_HALF_WIDTH - 3.8) * _smooth(t, 0.4, 0.80)
+        inner = bend - half
+        arc = (math.tau + end - start) * bend
+        taper = _smooth(t, 0.56, 0.83)
+        pts, sides = [], []
+        origin = QPointF(self.BLOB_CX, self.BLOB_CY)
+        for i in range(count):
+            distance = (arc + straight) * i / (count - 1)
+            if distance < arc:
+                angle = start + distance / bend
+                normal = QPointF(math.cos(angle), math.sin(angle))
+                # The inner arc stays concentric as the outside narrows.
+                profile = math.sin(math.pi * 0.5 * distance / arc) ** 1.35
+                width = half * (1 - taper * (1 - profile))
+                point = origin + normal * (inner + width)
             else:
-                v = (u - hook_end) / (1.0 - hook_end)
-                cx1 = self.TRACK_X
-                cy1 = self.TRACK_TOP_Y + v * (self.TRACK_BOT_Y - self.TRACK_TOP_Y)
+                normal = QPointF(math.cos(end), math.sin(end))
+                width = half
+                point = origin + normal * bend + QPointF(0, distance - arc)
+            pts.append(point)
+            sides.append(normal * width)
+        return pts, sides
 
-            # Outward clockwise peel ribbon motion swinging cleanly outside the emerging circles
-            px = cx0 + (cx1 - cx0) * t + bulge * (28.0 * math.sin(math.pi * u) + 34.0 * (u ** 0.8))
-            py = cy0 + (cy1 - cy0) * t + bulge * (u ** 1.3) * 14.0
-            pts.append(QPointF(px, py))
-        return pts
-
-    def _subpath(self, pts: list[QPointF], end_frac: float) -> QPainterPath:
-        path = QPainterPath()
-        frac = max(0.0, min(1.0, end_frac))
-        if frac <= 0.001 or len(pts) < 2:
-            return path
-        total_segs = len(pts) - 1
-        exact = frac * total_segs
-        full = int(exact)
-        rem = exact - full
-        path.moveTo(pts[0])
-        for i in range(1, min(len(pts), full + 1)):
-            path.lineTo(pts[i])
-        if full < total_segs and rem > 1e-4:
-            p0 = pts[full]
-            p1 = pts[full + 1]
-            path.lineTo(QPointF(p0.x() + (p1.x() - p0.x()) * rem, p0.y() + (p1.y() - p0.y()) * rem))
-        return path
+    def _project_scrubber(self, pos: QPointF) -> tuple[float, float]:
+        """Project onto the rendered centerline, including the hooked first seconds."""
+        pts = self.scrubber_curve_points()
+        best = math.inf
+        fraction = 0.0
+        for i, (a, b) in enumerate(zip(pts, pts[1:])):
+            edge = b - a
+            u = max(0.0, min(1.0, QPointF.dotProduct(pos - a, edge) / QPointF.dotProduct(edge, edge)))
+            delta = pos - (a + edge * u)
+            dist2 = QPointF.dotProduct(delta, delta)
+            if dist2 < best:
+                best = dist2
+                fraction = (i + u) / (len(pts) - 1)
+        return fraction, math.sqrt(best)
 
     def _slider_rect(self, btn_idx: int) -> QRectF:
         cy = self.BTN_START_Y + btn_idx * self.BTN_STEP_Y
@@ -418,15 +425,12 @@ class BlobWidget(QWidget):
         return QRectF(sr.left() - 10, sr.top() - 16, (self.BLOB_CX + self.BTN_R) - (sr.left() - 10) + 4, sr.height() + 32)
 
     def _scrubber_hit_frac(self, pos: QPointF) -> float | None:
-        if self._morph_t < 0.72:
+        if not self._expanded or self._morph_t < 0.90:
             return None
-        if abs(pos.x() - self.TRACK_X) <= 18.0 and (self.TRACK_TOP_Y - 24.0) <= pos.y() <= (self.TRACK_BOT_Y + 12.0):
-            # Map vertical y to fraction matching the rendered scrubber curve
-            if pos.y() <= self.TRACK_TOP_Y:
-                return 0.0
-            v = (pos.y() - self.TRACK_TOP_Y) / max(1.0, self.TRACK_BOT_Y - self.TRACK_TOP_Y)
-            return max(0.0, min(1.0, 0.17 + v * 0.83))
-        return None
+        if math.hypot(pos.x() - self.BLOB_CX, pos.y() - self.BLOB_CY) <= self.BLOB_R + 2.0:
+            return None
+        fraction, distance = self._project_scrubber(pos)
+        return fraction if distance <= 11.0 else None
 
     def _update_hover_state(self, pos: QPointF) -> None:
         now = time.monotonic()
@@ -434,10 +438,10 @@ class BlobWidget(QWidget):
         self._hovered_blob = blob_dist <= self.BLOB_R + 3.0
 
         dismiss_dist = math.hypot(pos.x() - self.DISMISS_CX, pos.y() - self.DISMISS_CY)
-        self._hovered_dismiss = self._morph_t > 0.55 and dismiss_dist <= self.DISMISS_R + 4.0
+        self._hovered_dismiss = self._morph_t > 0.74 and dismiss_dist <= self.DISMISS_R + 4.0
 
         settings_dist = math.hypot(pos.x() - self.SETTINGS_CX, pos.y() - self.SETTINGS_CY)
-        self._hovered_settings = self._morph_t > 0.55 and settings_dist <= self.SETTINGS_R + 4.0
+        self._hovered_settings = self._morph_t > 0.62 and settings_dist <= self.SETTINGS_R + 4.0
 
         self._hovered_btn = None
         if self._morph_t > 0.55:
@@ -480,7 +484,9 @@ class BlobWidget(QWidget):
             self.setToolTip(tips.get(self._hovered_btn, ""))
         elif self._hovered_blob:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.setToolTip("Click to collapse · Drag to move" if self._expanded else "Click to expand · Drag to move")
+            action = "collapse" if self._expanded else "expand"
+            timing = f"{format_mmss(self._elapsed_s)} elapsed · {format_mmss(self._total_s - self._elapsed_s)} left"
+            self.setToolTip(f"Click to {action} · Drag to move" + (f"\n{timing}" if self._total_s > 0 else ""))
         else:
             self.setCursor(Qt.CursorShape.ArrowCursor)
             self.setToolTip("")
@@ -502,13 +508,13 @@ class BlobWidget(QWidget):
             return
 
         # 2. Volume / Speed horizontal sliders (if open)
-        if self._vol_hover_t > 0.25:
+        if self._expanded and self._vol_hover_t > 0.25:
             sr = self._slider_rect(3).adjusted(-6, -10, 6, 10)
             if sr.contains(pos):
                 self._active_slider = "volume"
                 self._apply_slider_from_x("volume", pos.x())
                 return
-        if self._spd_hover_t > 0.25:
+        if self._expanded and self._spd_hover_t > 0.25:
             sr = self._slider_rect(4).adjusted(-6, -10, 6, 10)
             if sr.contains(pos):
                 self._active_slider = "speed"
@@ -527,6 +533,7 @@ class BlobWidget(QWidget):
         # 4. Control circles (0..4)
         if self._hovered_btn is not None:
             btn = self._hovered_btn
+            self._press_times[btn] = 0.0
             if btn == 0:
                 self.play_pause_clicked.emit()
             elif btn == 1:
@@ -553,8 +560,8 @@ class BlobWidget(QWidget):
             return
 
         if self._scrubbing:
-            v = (pos.y() - self.TRACK_TOP_Y) / max(1.0, self.TRACK_BOT_Y - self.TRACK_TOP_Y)
-            u = max(0.0, min(1.0, 0.17 + v * 0.83)) if pos.y() > self.TRACK_TOP_Y else 0.0
+            u, _ = self._project_scrubber(pos)
+            self._scrubber_hover_u = u
             self._progress = u
             self.seek_requested.emit(u)
             self.update()
@@ -580,6 +587,7 @@ class BlobWidget(QWidget):
             return
         if self._scrubbing:
             self._scrubbing = False
+            self._update_hover_state(event.position())
             self.seek_requested.emit(self._progress)
             return
         if self._press_global is not None:
@@ -605,7 +613,9 @@ class BlobWidget(QWidget):
     def _apply_slider_from_x(self, which: str, x: float) -> None:
         btn_idx = 3 if which == "volume" else 4
         sr = self._slider_rect(btn_idx)
-        frac = max(0.0, min(1.0, (x - sr.left()) / max(1.0, sr.width())))
+        # The centers of the two rounded ends mark the extremes.
+        travel = sr.width() - sr.height()
+        frac = max(0.0, min(1.0, (x - sr.left() - sr.height() / 2) / travel))
         if which == "volume":
             self._volume = round(frac, 2)
             self._muted = False
@@ -632,397 +642,340 @@ class BlobWidget(QWidget):
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
-
-        # 1. Morphed circular->vertical playhead scrubber (drawn behind/beside blob)
+        p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
         self._paint_scrubber(p)
-
-        # 2. Compact remaining-time readout above blob (fades out on expand)
-        compact_alpha = max(0.0, 1.0 - self._morph_t * 2.2)
-        if compact_alpha > 0.02:
-            remaining = max(0.0, self._total_s - self._elapsed_s)
-            prefix = "~" if not self._is_exact and self._total_s > 0 else ""
-            label = f"{prefix}{format_mmss(remaining)}" if self._total_s > 0 else "--:--"
-            self._paint_badge_text(
-                p,
-                QPointF(self.BLOB_CX, self.BLOB_CY - self.RING_R - 14.0),
-                label,
-                alpha=int(255 * compact_alpha),
-            )
-
-        # 3. Expanded elapsed/total readout at bottom of vertical scrubber (fades in on expand)
-        exp_alpha = max(0.0, (self._morph_t - 0.55) / 0.45)
-        if exp_alpha > 0.02:
-            prefix = "~" if not self._is_exact and self._total_s > 0 else ""
-            label = f"{format_mmss(self._elapsed_s)} / {prefix}{format_mmss(self._total_s)}"
-            self._paint_badge_text(
-                p,
-                QPointF(self.TRACK_X - 8.0, self.TRACK_BOT_Y + 22.0),
-                label,
-                alpha=int(255 * exp_alpha),
-                font_px=11,
-            )
-
-        # 4. Five stacked control circles (emerge behind the main blob)
-        if self._morph_raw > 0.01:
-            for i in range(4, -1, -1):
-                self._paint_control_button(p, i)
-
-        # 5. Hover-revealed horizontal Volume & Speed sliders
-        if self._vol_hover_t > 0.02:
-            self._paint_slider(p, 3, self._vol_hover_t, 0.0 if self._muted else self._volume, f"{0 if self._muted else int(round(self._volume * 100))}%")
-        if self._spd_hover_t > 0.02:
-            spd_frac = (self._speed - 0.5) / 2.0
-            self._paint_slider(p, 4, self._spd_hover_t, spd_frac, _format_speed(self._speed))
-
-        # 6. Dismiss (x) and Settings (gear) companion buttons beside expanded blob
-        if self._morph_t > 0.25:
-            da = max(0.0, min(1.0, (self._morph_t - 0.25) / 0.55))
-            self._paint_dismiss(p, da)
-            self._paint_settings_btn(p, da)
-
-        # 7. Main blue blob + inner eye-tracking audio visualizer creature
+        self._paint_time(p)
+        if self._morph_t > 0.4:
+            for idx in range(5):
+                self._paint_control_button(p, idx)
+            self._paint_slider(p, 3, self._vol_hover_t, 0.0 if self._muted else self._volume)
+            self._paint_slider(p, 4, self._spd_hover_t, (self._speed - 0.5) / 2.0)
+            self._paint_companions(p)
         self._paint_blob(p)
-
-        # 8. Hover timestamp pill when hovering over expanded vertical scrubber
-        if self._scrubber_hover_u is not None and self._morph_t > 0.8 and self._total_s > 0:
-            v = max(0.0, min(1.0, (self._scrubber_hover_u - 0.17) / 0.83))
-            hy = self.TRACK_TOP_Y + v * (self.TRACK_BOT_Y - self.TRACK_TOP_Y)
-            self._paint_badge_text(
-                p,
-                QPointF(self.TRACK_X + 2.0, hy - 14.0),
-                format_mmss(self._scrubber_hover_u * self._total_s),
-                alpha=240,
-                font_px=10,
-            )
-
         p.end()
 
-    def _paint_badge_text(self, p: QPainter, center: QPointF, text: str, alpha: int = 255, font_px: int = 12) -> None:
-        font = QFont("Segoe UI", font_px)
+    def _paint_time(self, p: QPainter) -> None:
+        prefix = "~" if not self._is_exact else ""
+        label = f"{prefix}{format_mmss(self._total_s)}" if self._total_s > 0 else "--:--"
+        t = self._morph_t
+        p.save()
+        font = QFont("Segoe UI")
+        font.setPixelSize(15)
         font.setBold(True)
         p.setFont(font)
-        fm = QFontMetricsF(font)
-        tw = fm.horizontalAdvance(text)
-        th = fm.height()
-        pw = tw + 14.0
-        ph = th + 3.0
-        px = max(4.0, min(self.width() - pw - 4.0, center.x() - pw / 2.0))
-        py = max(2.0, min(self.height() - ph - 2.0, center.y() - ph / 2.0))
-        pill = QRectF(px, py, pw, ph)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(15, 22, 32, int(alpha * 0.72)))
-        p.drawRoundedRect(pill, pill.height() / 2.0, pill.height() / 2.0)
-        p.setPen(QColor(186, 214, 245, alpha))
-        p.drawText(pill, Qt.AlignmentFlag.AlignCenter, text)
-
-    def _paint_scrubber(self, p: QPainter) -> None:
-        pts = self.scrubber_curve_points(self._morph_t)
-        full_path = self._subpath(pts, 1.0)
-
-        track_w = 5.0 + 2.2 * self._morph_t
-        if self._scrubber_hover_u is not None or self._scrubbing:
-            track_w += 2.0
-
-        # Subtle dark halo behind track for crisp visibility over any window
-        halo_pen = QPen(QColor(12, 18, 28, 70), track_w + 3.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-        p.setPen(halo_pen)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawPath(full_path)
-
-        # Base grey track
-        base_pen = QPen(QColor(128, 138, 150, 215), track_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-        p.setPen(base_pen)
-        p.drawPath(full_path)
-
-        # Buffered progress layer (soft light blue)
-        if self._buffered_frac > 0.005:
-            buf_path = self._subpath(pts, self._buffered_frac)
-            buf_pen = QPen(QColor(115, 165, 220, 140), track_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-            p.setPen(buf_pen)
-            p.drawPath(buf_path)
-
-        # Active playback progress layer
-        if self._progress > 0.002:
-            prog_path = self._subpath(pts, self._progress)
-            prog_pen = QPen(QColor(82, 142, 218, 250), track_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-            p.setPen(prog_pen)
-            p.drawPath(prog_path)
-
-            # Subtle scrubber thumb dot in expanded state
-            if self._morph_t > 0.65:
-                thumb_idx = min(len(pts) - 1, int(round(self._progress * (len(pts) - 1))))
-                tp = pts[thumb_idx]
-                tr = (track_w * 0.78) * min(1.0, (self._morph_t - 0.65) / 0.35)
-                p.setPen(QPen(QColor(235, 245, 255, 230), 1.5))
-                p.setBrush(QColor(55, 135, 235))
-                p.drawEllipse(tp, tr, tr)
-
-    def _paint_blob(self, p: QPainter) -> None:
-        cx, cy, r = self.BLOB_CX, self.BLOB_CY, self.BLOB_R
-
-        # Soft drop shadow
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(0, 0, 0, 75))
-        p.drawEllipse(QPointF(cx, cy + 3.0), r + 1.0, r + 1.0)
-
-        # Outer blue circular blob with gentle highlight gradient
-        grad = QRadialGradient(QPointF(cx - r * 0.28, cy - r * 0.32), r * 1.45)
-        grad.setColorAt(0.0, QColor(40, 185, 255))
-        grad.setColorAt(0.55, QColor(0, 152, 247))
-        grad.setColorAt(1.0, QColor(0, 118, 205))
-        p.setBrush(grad)
-        p.setPen(QPen(QColor(255, 255, 255, 85 if self._hovered_blob else 45), 1.2))
-        p.drawEllipse(QPointF(cx, cy), r, r)
-
-        # Clip darker inner visualizer shape neatly inside the blob
-        clip_path = QPainterPath()
-        clip_path.addEllipse(QPointF(cx, cy), r - 2.0, r - 2.0)
-        p.save()
-        p.setClipPath(clip_path)
-
-        vis_cx = cx + self._eye_offset.x()
-        vis_cy = cy + self._eye_offset.y()
-        self._paint_inner_visualizer(p, QPointF(vis_cx, vis_cy))
+        p.setPen(QColor("#5874b2"))
+        if t < 0.24:
+            fade = _smooth(t, 0.0, 0.24)
+            p.setOpacity(1.0 - fade)
+            p.drawText(QRectF(self.BLOB_CX - 60, 6 - 5 * fade, 120, 20), Qt.AlignCenter, label)
+        elif t > 0.78:
+            fade = _smooth(t, 0.78, 0.98)
+            p.setOpacity(fade)
+            left = self.TRACK_X + 11.0
+            y = self.TRACK_BOT_Y - 6.0 + 6 * (1 - fade)
+            target = self._progress if self._scrubbing else self._scrubber_hover_u
+            if target is not None and self._total_s > 0:
+                label = format_mmss(target * self._total_s)
+                pts = self.scrubber_curve_points()
+                index = target * (len(pts) - 1)
+                k = min(int(index), len(pts) - 2)
+                y = pts[k].y() + (pts[k + 1].y() - pts[k].y()) * (index - k) - 10
+                p.setPen(self.INK)
+            width = self.CANVAS_W - left - 2
+            if QFontMetricsF(font).horizontalAdvance(label) > width:
+                font.setPixelSize(12)
+                p.setFont(font)
+            p.drawText(QRectF(left, y, width, 20), Qt.AlignLeft | Qt.AlignVCenter, label)
         p.restore()
 
-    def _paint_inner_visualizer(self, p: QPainter, center: QPointF) -> None:
-        """Organic 8-lobe creature animating with audio RMS + 5 spectral bands (eye-tracking inside blob)."""
-        num_lobes = 10
-        base_r = 9.2
+    def _paint_scrubber(self, p: QPainter) -> None:
+        pts, sides = self._scrubber_profile(self._morph_t, 160)
+        last = len(pts) - 1
+        slash = _smooth(self._morph_t, 0.68, 0.90)
+        # The two sides of the diagonal foot end 12 logical pixels apart.
+        def ribbon(frac: float, full: bool = False) -> QPainterPath:
+            # Interpolate between samples so progress moves continuously.
+            end = frac * last
+            k = min(int(end), last - 1)
+            u = end - k
+            tip = pts[k] * (1 - u) + pts[k + 1] * u
+            side = sides[k] * (1 - u) + sides[k + 1] * u
+            path = QPainterPath(pts[0] - sides[0])
+            # The rounded caps overlap briefly as the ring closes.
+            path.setFillRule(Qt.WindingFill)
+            for i in range(1, k + 1):
+                path.lineTo(pts[i] - sides[i])
+            # Round the free end while it travels, then flatten it into
+            # the diagonal foot. The moving playback cap stays round.
+            cut = slash if full else 0.0
+            side -= QPointF(0, 6.0 * cut)
+            down = QPointF(-side.y(), side.x()) * (1 - cut)
+            path.lineTo(tip - side)
+            path.cubicTo(tip - side + down * 0.552, tip + down - side * 0.552, tip + down)
+            path.cubicTo(tip + down + side * 0.552, tip + side + down * 0.552, tip + side)
+            # Skip the final samples under the diagonal cut.
+            for i in range(k - 3 if full and slash > 0 else k, -1, -1):
+                path.lineTo(pts[i] + sides[i])
+            # Close the other end with a cap that vanishes into the taper.
+            across = sides[0]
+            back = QPointF(across.y(), -across.x())
+            root = pts[0]
+            path.cubicTo(root + across + back * 0.552, root + back + across * 0.552, root + back)
+            path.cubicTo(root + back - across * 0.552, root - across + back * 0.552, root - across)
+            path.closeSubpath()
+            return path
 
-        if self._state == "playing":
-            energy = min(1.0, self._vis_smooth_rms * 4.8)
-        elif self._state in ("preparing", "buffering"):
-            energy = 0.28 + 0.18 * math.sin(self._phase * 6.5)
-        elif self._state == "paused":
-            energy = 0.08
-        else:
-            energy = 0.14
+        base = ribbon(1.0, full=True)
+        p.fillPath(base, self.TRACK)
+        if (self._scrubber_hover_u is not None or self._scrubbing) and self._progress < self._buffered_frac < 1:
+            # Surface buffered audio on interaction, retaining the grey resting rail.
+            p.fillPath(ribbon(self._buffered_frac).intersected(base), QColor("#8d9bab"))
+        if self._progress > 0:
+            played = ribbon(self._progress)
+            if self._progress > 0.93 and slash > 0:
+                played = played.intersected(base) if self._progress < 1.0 else base
+            p.fillPath(played, self.PLAYED)
 
-        # Organic 9-lobe playful ink-splat eye creature
-        num_lobes = 9
-        base_r = 9.0
-        pts: list[QPointF] = []
-        for i in range(num_lobes):
-            theta = (2.0 * math.pi * i) / num_lobes + self._phase * (0.55 if self._state == "playing" else 0.2)
-            band = self._vis_bands[i % 5]
-            asym = 0.55 + 0.45 * math.sin(i * 2.37 + 0.7)
-            if self._state == "playing":
-                lobe = (
-                    (asym * 2.0 - 0.8) * (1.8 + 3.6 * band)
-                    + math.sin(self._phase * 8.2 + i * 1.9) * 1.4 * energy
-                    + energy * 2.4
-                )
-            elif self._state in ("preparing", "buffering"):
-                lobe = (asym * 2.0 - 0.8) * 2.2 + math.sin(self._phase * 5.0 + i * 1.4) * 1.8
+    def _eye_path(self) -> QPainterPath:
+        """Round an asymmetric silhouette while independently moving its tips."""
+        energy = self._voice_energy
+        rest_radius = 7.5
+        if energy == 0:
+            resting = QPainterPath()
+            resting.addEllipse(QPointF(), rest_radius, rest_radius)
+            return resting
+
+        # Open the silhouette on soft voices, leaving a wide range of motion
+        # for the tips on loud vowels. No independent idle or loading wobble.
+        opening = 1.0 - (1.0 - energy) ** 3
+        points = []
+        for x, y, band in self._EYE_CONTOUR:
+            length = math.hypot(x, y)
+            direction = QPointF(x / length, y / length)
+            if band is None:
+                radius = length * (0.90 + energy * 0.16)
             else:
-                lobe = (asym * 2.0 - 0.8) * 2.3 + math.sin(i * 1.7 + 0.3) * 0.9
-            rad = max(5.2, min(16.8, base_r + lobe))
-            pts.append(QPointF(center.x() + rad * math.cos(theta), center.y() + rad * math.sin(theta)))
+                level = max(0.0, min(1.0, self._vis_bands[band]))
+                reach = max(0.0, QPointF.dotProduct(self._eye_offset, direction) / self._EYE_REACH)
+                radius = length * 0.80 + energy * (2.7 + 5.0 * level) + 4.3 * reach ** 5
+            # Withdraw the tips beneath the circular core at low volume.
+            points.append(direction * (6.2 + opening * (min(17.6, radius) - 6.2)))
 
-        splat = _catmull_rom_closed_path(pts)
-        # Slightly warmer/muted dark navy-blue when paused, deep crisp teal-blue when speaking
-        if self._state == "error":
-            fill = QColor(145, 28, 42, 235)
-        elif self._state == "paused":
-            fill = QColor(0, 74, 118, 220)
-        else:
-            fill = QColor(0, 82, 130, 240)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(fill)
-        p.drawPath(splat)
+        # Fillet the peaks and valleys with tangent quadratic arcs. Leave
+        # straight shoulders on the long spikes so the tips stay expressive.
+        def shoulder(point: QPointF, neighbor: QPointF, rounding: float) -> QPointF:
+            edge = neighbor - point
+            return point + edge * min(0.48, rounding / math.hypot(edge.x(), edge.y()))
 
-    def _paint_dismiss(self, p: QPainter, alpha: float) -> None:
-        cx, cy = self.DISMISS_CX, self.DISMISS_CY
-        r = self.DISMISS_R * (0.6 + 0.4 * alpha)
-        p.setPen(Qt.PenStyle.NoPen)
-        bg = QColor(110, 118, 128, int(235 * alpha)) if not self._hovered_dismiss else QColor(200, 68, 72, int(245 * alpha))
-        p.setBrush(bg)
-        p.drawEllipse(QPointF(cx, cy), r, r)
-        pen = QPen(QColor(24, 28, 34, int(240 * alpha)) if not self._hovered_dismiss else QColor(255, 255, 255, int(245 * alpha)), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
-        p.setPen(pen)
-        d = r * 0.42
-        p.drawLine(QPointF(cx - d, cy - d), QPointF(cx + d, cy + d))
-        p.drawLine(QPointF(cx + d, cy - d), QPointF(cx - d, cy + d))
-
-    def _paint_settings_btn(self, p: QPainter, alpha: float) -> None:
-        cx, cy = self.SETTINGS_CX, self.SETTINGS_CY
-        r = self.SETTINGS_R * (0.6 + 0.4 * alpha)
-        p.setPen(Qt.PenStyle.NoPen)
-        bg = (
-            QColor(110, 122, 136, int(232 * alpha))
-            if not self._hovered_settings
-            else QColor(36, 152, 240, int(248 * alpha))
-        )
-        p.setBrush(bg)
-        p.drawEllipse(QPointF(cx, cy), r, r)
-
-        # Crisp 6-tooth vector gear icon
-        ink = QColor(24, 30, 38, int(240 * alpha)) if not self._hovered_settings else QColor(255, 255, 255, int(250 * alpha))
-        outer_r = r * 0.62
-        inner_r = r * 0.44
-        gear = QPainterPath()
-        teeth = 6
-        for i in range(teeth * 2):
-            ang = math.radians(i * (360.0 / (teeth * 2)) - 15.0)
-            rad = outer_r if i % 2 == 0 else inner_r
-            pt = QPointF(cx + rad * math.cos(ang), cy + rad * math.sin(ang))
+        path = QPainterPath()
+        for i, point in enumerate(points):
+            rounding = 3.65 if self._EYE_CONTOUR[i][2] is not None else 2.0
+            enter = shoulder(point, points[i - 1], rounding)
+            leave = shoulder(point, points[(i + 1) % len(points)], rounding)
             if i == 0:
-                gear.moveTo(pt)
+                path.moveTo(enter)
             else:
-                gear.lineTo(pt)
-        gear.closeSubpath()
-        p.setBrush(ink)
-        p.setPen(QPen(ink, 1.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-        p.drawPath(gear)
-        # Center hole
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(bg)
-        p.drawEllipse(QPointF(cx, cy), r * 0.22, r * 0.22)
+                path.lineTo(enter)
+            path.quadTo(point, leave)
+        path.closeSubpath()
+        # Both contours wind clockwise. Keep the curves intact at low levels.
+        path.setFillRule(Qt.WindingFill)
+        path.addEllipse(QPointF(), rest_radius, rest_radius)
+        return path
+
+    def _paint_blob(self, p: QPainter) -> None:
+        center = QPointF(self.BLOB_CX, self.BLOB_CY)
+        p.setBrush(self.FACE)
+        p.drawEllipse(center, self.BLOB_R, self.BLOB_R)
+        p.save()
+        p.translate(center + self._eye_offset)
+        p.fillPath(self._eye_path(), QColor("#ac364b") if self._state == "error" else self.VISUALIZER)
+        p.restore()
+
+    @staticmethod
+    def _stroke(color: QColor, width: float) -> QPen:
+        return QPen(color, width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+
+    def _paint_companions(self, p: QPainter) -> None:
+        for gear, x, y, r, hover in (
+            (False, self.DISMISS_CX, self.DISMISS_CY, self.DISMISS_R, self._hovered_dismiss),
+            (True, self.SETTINGS_CX, self.SETTINGS_CY, self.SETTINGS_R, self._hovered_settings),
+        ):
+            # The trailing end passes the gear first and the close button last.
+            t = (self._morph_t - (0.56 if gear else 0.68)) / 0.26
+            if t <= 0:
+                continue
+            p.save()
+            p.translate(x, y)
+            scale = _ease_out_back(t) * (1.09 if hover else 1.0)
+            p.scale(scale, scale)
+            p.setBrush(QColor("#ce566b") if hover and not gear else self.COMPANION)
+            p.drawEllipse(QPointF(), r, r)
+            p.setPen(self._stroke(QColor("#ffffff"), 2.0 if gear else 1.8))
+            if gear:
+                p.rotate(45 * (1 - _smooth(t, 0, 1)))
+                p.drawEllipse(QPointF(), 3.05, 3.05)
+                for _ in range(8):
+                    p.drawLine(QPointF(0, 3.25), QPointF(0, 4.35))
+                    p.rotate(45)
+            else:
+                p.drawLine(QPointF(-2.65, -2.65), QPointF(2.65, 2.65))
+                p.drawLine(QPointF(-2.65, 2.65), QPointF(2.65, -2.65))
+            p.restore()
 
     def _paint_control_button(self, p: QPainter, idx: int) -> None:
-        center, r, alpha = self.button_center(idx)
-        if alpha <= 0.02:
+        center, r, opacity = self.button_center(idx)
+        if opacity < 0.01:
             return
-        h, s, l = self.BTN_COLORS[idx]
-        if self._hovered_btn == idx:
-            l = min(94.0, l + 5.0)
-        fill = _hsl_color(h, s, l, int(248 * alpha))
+        p.save()
+        p.setOpacity(opacity)
+        p.translate(center)
+        press = self._press_times[idx]
+        bounce = -0.15 * math.sin(math.tau * press) * (1 - press) ** 2
+        scale = r / self.BTN_R * (1.0 + 0.06 * self._hover_scales[idx] + bounce)
+        p.scale(scale, scale)
+        color = _hsl_color(*self.BTN_COLORS[idx])
+        p.setBrush(color)
+        p.drawEllipse(QPointF(), self.BTN_R, self.BTN_R)
+        self._paint_control_icon(p, idx, color)
+        p.restore()
 
-        # Soft drop shadow
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(0, 0, 0, int(60 * alpha)))
-        p.drawEllipse(QPointF(center.x(), center.y() + 2.2), r, r)
-
-        # Circle body
-        p.setBrush(fill)
-        border_a = int((110 if self._hovered_btn == idx else 45) * alpha)
-        p.setPen(QPen(QColor(255, 255, 255, border_a), 1.2))
-        p.drawEllipse(center, r, r)
-
-        # Icon ink color (deep blue from sketch)
-        ink = QColor(6, 62, 100, int(245 * alpha))
-        muted_ink = QColor(40, 78, 102, int(145 * alpha))
-
-        if idx == 0:  # Play / Pause
+    def _paint_control_icon(self, p: QPainter, idx: int, color: QColor) -> None:
+        """Rounded vector glyphs on a shared 20px grid, centered on the button."""
+        hover = self._hover_scales[idx]
+        p.setBrush(Qt.NoBrush)
+        p.setPen(self._stroke(self.INK, 2.6))
+        if idx == 0:
             if self._state == "playing":
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(ink)
-                p.drawRoundedRect(QRectF(center.x() - 6.0, center.y() - 7.5, 4.2, 15.0), 1.5, 1.5)
-                p.drawRoundedRect(QRectF(center.x() + 1.8, center.y() - 7.5, 4.2, 15.0), 1.5, 1.5)
+                p.setPen(Qt.NoPen)
+                p.setBrush(self.INK)
+                for sign in (-1, 1):
+                    x = sign * (4.25 + 0.6 * hover)
+                    p.drawRoundedRect(QRectF(x - 2.4, -8, 4.8, 16), 2.4, 2.4)
             else:
-                tri = QPainterPath()
-                tri.moveTo(center.x() - 4.5, center.y() - 7.5)
-                tri.lineTo(center.x() + 7.5, center.y())
-                tri.lineTo(center.x() - 4.5, center.y() + 7.5)
-                tri.closeSubpath()
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(ink)
-                p.drawPath(tri)
-
-        elif idx == 1:  # Highlight Mode: W / S / Off
-            font = QFont("Segoe UI", 13)
-            font.setBold(True)
-            p.setFont(font)
-            if self._highlight_mode == "word":
-                p.setPen(ink)
-                p.drawText(QRectF(center.x() - r, center.y() - r, r * 2, r * 2), Qt.AlignmentFlag.AlignCenter, "W")
-            elif self._highlight_mode == "sentence":
-                p.setPen(ink)
-                p.drawText(QRectF(center.x() - r, center.y() - r, r * 2, r * 2), Qt.AlignmentFlag.AlignCenter, "S")
+                play = QPainterPath(QPointF(-6.3, -5.9))
+                play.cubicTo(-6.3, -8.3, -4.5, -9.1, -2.4, -7.9)
+                play.lineTo(7.5, -2.1)
+                play.cubicTo(9.4, -1.0, 9.4, 1.0, 7.5, 2.1)
+                play.lineTo(-2.4, 7.9)
+                play.cubicTo(-4.5, 9.1, -6.3, 8.3, -6.3, 5.9)
+                play.closeSubpath()
+                p.fillPath(play, self.INK)
+        elif idx == 1:
+            # The underline previews the highlight span of each reading mode.
+            sentence = self._highlight_mode == "sentence"
+            off = self._highlight_mode == "off"
+            p.setPen(self._stroke(self.INK, 3.0))
+            if sentence:
+                glyph = QPainterPath(QPointF(4.3, -6.8))
+                glyph.cubicTo(1.3, -9.3, -4.7, -8.5, -4.7, -5.3)
+                glyph.cubicTo(-4.7, -1.6, 4.9, -3.3, 4.9, 0.7)
+                glyph.cubicTo(4.9, 4.5, -1.6, 4.7, -4.7, 2.0)
             else:
-                p.setPen(muted_ink)
-                p.drawText(QRectF(center.x() - r, center.y() - r, r * 2, r * 2), Qt.AlignmentFlag.AlignCenter, "W")
-                p.setPen(QPen(QColor(150, 50, 58, int(215 * alpha)), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-                p.drawLine(QPointF(center.x() - 8, center.y() + 8), QPointF(center.x() + 8, center.y() - 8))
-
-        elif idx == 2:  # Auto-Scroll Toggle (5th circle, above Volume)
-            pen = QPen(ink if self._auto_scroll else muted_ink, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-            p.setPen(pen)
-            # Three compact text lines + downward follow arrow on right
-            for row, lw in enumerate((8.0, 6.0, 8.0)):
-                ly = center.y() - 5.5 + row * 5.5
-                p.drawLine(QPointF(center.x() - 9.0, ly), QPointF(center.x() - 9.0 + lw, ly))
-            ax = center.x() + 5.5
-            p.drawLine(QPointF(ax, center.y() - 6.5), QPointF(ax, center.y() + 6.5))
-            p.drawLine(QPointF(ax - 3.6, center.y() + 3.0), QPointF(ax, center.y() + 6.8))
-            p.drawLine(QPointF(ax + 3.6, center.y() + 3.0), QPointF(ax, center.y() + 6.8))
+                glyph = QPainterPath(QPointF(-8.3, -7.3))
+                glyph.lineTo(-5.4, 2.3)
+                glyph.quadTo(-4.8, 4.0, -3.9, 2.4)
+                glyph.lineTo(-0.8, -3.5)
+                glyph.quadTo(0, -5.0, 0.8, -3.5)
+                glyph.lineTo(3.9, 2.4)
+                glyph.quadTo(4.8, 4.0, 5.4, 2.3)
+                glyph.lineTo(8.3, -7.3)
+            if off:
+                p.translate(0, 2)
+            p.drawPath(glyph)
+            if off:
+                p.translate(0, -2)
+                self._paint_slash(p, color)
+            else:
+                span = (8 if sentence else 5) + 1.25 * hover
+                p.setPen(self._stroke(self.INK, 2.5))
+                p.drawLine(QPointF(-span, 8), QPointF(span, 8))
+        elif idx == 2:
+            # Leave separation between the text and the descending arrow.
+            p.setPen(self._stroke(self.INK, 2.5))
+            for y, end in ((-5.5, -0.8), (0, -2.8), (5.5, -2.8)):
+                p.drawLine(QPointF(-9.0, y), QPointF(end, y))
+            p.save()
+            p.translate(5.5, hover * 1.65)
+            p.drawLine(QPointF(0, -7.0), QPointF(0, 6.6))
+            p.drawPolyline([QPointF(-3.9, 2.8), QPointF(0, 6.8), QPointF(3.9, 2.8)])
+            p.restore()
             if not self._auto_scroll:
-                p.setPen(QPen(QColor(150, 50, 58, int(215 * alpha)), 2.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-                p.drawLine(QPointF(center.x() - 8, center.y() + 8), QPointF(center.x() + 8, center.y() - 8))
-
-        elif idx == 3:  # Volume speaker icon
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(muted_ink if self._muted or self._volume < 0.01 else ink)
-            sp = QPainterPath()
-            sp.moveTo(center.x() - 9.0, center.y() - 3.8)
-            sp.lineTo(center.x() - 4.5, center.y() - 3.8)
-            sp.lineTo(center.x() + 0.8, center.y() - 8.2)
-            sp.lineTo(center.x() + 0.8, center.y() + 8.2)
-            sp.lineTo(center.x() - 4.5, center.y() + 3.8)
-            sp.lineTo(center.x() - 9.0, center.y() + 3.8)
-            sp.closeSubpath()
-            p.drawPath(sp)
+                self._paint_slash(p, color)
+        elif idx == 3:
+            speaker = QPainterPath(QPointF(-8.5, -4))
+            speaker.lineTo(-5.9, -4)
+            speaker.lineTo(-1.8, -7.5)
+            speaker.cubicTo(-0.3, -8.8, 1.1, -8.0, 1.1, -6.1)
+            speaker.lineTo(1.1, 6.1)
+            speaker.cubicTo(1.1, 8.0, -0.3, 8.8, -1.8, 7.5)
+            speaker.lineTo(-5.9, 4)
+            speaker.lineTo(-8.5, 4)
+            speaker.quadTo(-10.5, 4, -10.5, 2)
+            speaker.lineTo(-10.5, -2)
+            speaker.quadTo(-10.5, -4, -8.5, -4)
+            p.fillPath(speaker, self.INK)
+            p.setPen(self._stroke(self.INK, 2.4))
             if self._muted or self._volume < 0.01:
-                p.setPen(QPen(QColor(165, 52, 60, int(230 * alpha)), 2.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-                p.drawLine(QPointF(center.x() + 4.0, center.y() - 3.8), QPointF(center.x() + 10.0, center.y() + 3.8))
-                p.drawLine(QPointF(center.x() + 10.0, center.y() - 3.8), QPointF(center.x() + 4.0, center.y() + 3.8))
+                p.drawLine(QPointF(5, -2.5), QPointF(10, 2.5))
+                p.drawLine(QPointF(5, 2.5), QPointF(10, -2.5))
             else:
-                p.setPen(QPen(ink, 1.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-                p.setBrush(Qt.BrushStyle.NoBrush)
-                p.drawArc(QRectF(center.x() - 1.5, center.y() - 4.8, 7.0, 9.6), -52 * 16, 104 * 16)
-                if self._volume >= 0.45:
-                    p.drawArc(QRectF(center.x() - 2.5, center.y() - 8.2, 12.0, 16.4), -52 * 16, 104 * 16)
+                for x, h in ((4.5, 3.1), (7.6 + hover, 6.5)):
+                    arc = QPainterPath(QPointF(x, -h))
+                    arc.cubicTo(x + 0.54 * h, -0.48 * h, x + 0.54 * h, 0.48 * h, x, h)
+                    p.drawPath(arc)
+        else:
+            self._paint_speed(p)
 
-        elif idx == 4:  # Playback speed readout
-            label = _format_speed(self._speed)
-            font_px = 12 if len(label) <= 3 else 10
-            font = QFont("Segoe UI", font_px)
+    def _paint_speed(self, p: QPainter) -> None:
+        # Outline the number once at a large size for smooth scaling during
+        # the spring animation. Fit 1x through 2.45x without clipping.
+        digits = _format_speed(self._speed)[:-1]
+        font = QFont("Segoe UI")
+        font.setWeight(QFont.Weight.Bold)
+        font.setPixelSize(64)
+        font.setLetterSpacing(QFont.AbsoluteSpacing, -2)
+        number = QPainterPath()
+        number.addText(QPointF(), font, digits)
+        box = number.boundingRect()
+        scale = min(15.0 / box.height(), 31.0 / (box.width() + 37.0))
+        p.scale(scale, scale)
+        p.translate(-box.center().x() - 18.5, -box.center().y())
+        p.fillPath(number, self.INK)
+        p.translate(box.right() + 23, box.center().y() + 1.5)
+        p.setPen(self._stroke(self.INK, 8.2))
+        p.drawLine(QPointF(-10, -10), QPointF(10, 10))
+        p.drawLine(QPointF(-10, 10), QPointF(10, -10))
+
+    def _paint_slash(self, p: QPainter, color: QColor) -> None:
+        for ink, width in ((color, 4.8), (self.INK, 2.35)):
+            p.setPen(self._stroke(ink, width))
+            p.drawLine(QPointF(-9, 9), QPointF(9, -9))
+
+    def _paint_slider(self, p: QPainter, idx: int, reveal: float, value: float) -> None:
+        reveal *= _smooth(self._morph_t, 0.72, 0.94)
+        if reveal <= 0.01:
+            return
+        rect = self._slider_rect(idx)
+        p.save()
+        p.setOpacity(_smooth(reveal, 0, 0.45))
+        # Reveal from the button outwards without shifting the value under the pointer.
+        extent = rect.width() * (1 - (1 - reveal) ** 3)
+        rect.setLeft(rect.right() - extent)
+        r = self.SLIDER_H / 2
+        p.setBrush(self.TRACK)
+        p.drawRoundedRect(rect, r, r)
+        if value > 0:
+            fill = QRectF(rect)
+            fill.setWidth(min(rect.width(), 2 * r + (rect.width() - 2 * r) * value))
+            p.setBrush(self.PLAYED)
+            p.drawRoundedRect(fill, r, r)
+        if self._active_slider == "volume" and idx == 3:
+            font = QFont("Segoe UI")
+            font.setPixelSize(13)
             font.setBold(True)
             p.setFont(font)
-            p.setPen(ink)
-            p.drawText(QRectF(center.x() - r, center.y() - r, r * 2, r * 2), Qt.AlignmentFlag.AlignCenter, label)
-
-    def _paint_slider(self, p: QPainter, btn_idx: int, reveal_t: float, value_frac: float, badge_text: str) -> None:
-        eased = _ease_out_cubic(reveal_t)
-        full_sr = self._slider_rect(btn_idx)
-        cur_w = full_sr.width() * eased
-        sr = QRectF(full_sr.right() - cur_w, full_sr.top(), cur_w, full_sr.height())
-        alpha = int(245 * min(1.0, reveal_t * 1.4))
-
-        # Soft pill backdrop housing slider + readout
-        backdrop = QRectF(sr.left() - 46.0, sr.top() - 9.0, cur_w + 54.0, sr.height() + 18.0)
-        p.setPen(QPen(QColor(255, 255, 255, int(28 * eased)), 1.0))
-        p.setBrush(QColor(18, 24, 34, int(228 * eased)))
-        p.drawRoundedRect(backdrop, backdrop.height() / 2.0, backdrop.height() / 2.0)
-
-        # Value badge text on left of slider
-        if eased > 0.5:
-            font = QFont("Segoe UI", 9)
-            font.setBold(True)
-            p.setFont(font)
-            p.setPen(QColor(196, 222, 248, int(240 * (eased - 0.5) * 2.0)))
-            p.drawText(QRectF(backdrop.left() + 6.0, backdrop.top(), 38.0, backdrop.height()), Qt.AlignmentFlag.AlignCenter, badge_text)
-
-        # Base grey rail
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(115, 126, 138, alpha))
-        p.drawRoundedRect(sr, sr.height() / 2.0, sr.height() / 2.0)
-
-        # Active blue fill
-        fill_w = max(sr.height(), cur_w * max(0.0, min(1.0, value_frac)))
-        fill_rect = QRectF(sr.left(), sr.top(), min(cur_w, fill_w), sr.height())
-        grad = QLinearGradient(fill_rect.topLeft(), fill_rect.topRight())
-        grad.setColorAt(0.0, QColor(90, 145, 222, alpha))
-        grad.setColorAt(1.0, QColor(56, 165, 245, alpha))
-        p.setBrush(grad)
-        p.drawRoundedRect(fill_rect, sr.height() / 2.0, sr.height() / 2.0)
-
-        # Crisp thumb knob
-        kx = sr.left() + cur_w * max(0.0, min(1.0, value_frac))
-        ky = sr.center().y()
-        p.setBrush(QColor(238, 247, 255, alpha))
-        p.setPen(QPen(QColor(35, 118, 204, alpha), 1.6))
-        p.drawEllipse(QPointF(kx, ky), 6.2, 6.2)
+            p.setPen(self.PLAYED)
+            p.drawText(rect.adjusted(-55, -3, -rect.width() - 5, 3), Qt.AlignRight | Qt.AlignVCenter, f"{value:.0%}")
+        p.restore()

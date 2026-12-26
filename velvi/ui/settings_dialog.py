@@ -1,43 +1,28 @@
-"""Full 4-tab Velvi Settings Studio: Voices & Cloning, Controls & Triggers, Playback & Appearance, Engine."""
+"""Velvi settings and voice library."""
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import replace
-import logging
+import re
 import os
 from pathlib import Path
 import threading
 
-import numpy as np
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QTimer, Signal, QSize, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QCheckBox,
-    QComboBox,
-    QDialog,
-    QDoubleSpinBox,
-    QFileDialog,
-    QFormLayout,
-    QFrame,
-    QGroupBox,
-    QHBoxLayout,
-    QLabel,
-    QLineEdit,
-    QListWidget,
-    QListWidgetItem,
-    QMessageBox,
-    QProgressBar,
-    QPushButton,
-    QSlider,
-    QSpinBox,
-    QTabWidget,
-    QVBoxLayout,
-    QWidget,
+    QAbstractItemView, QButtonGroup, QDialog, QDoubleSpinBox, QFileDialog,
+    QFrame, QHBoxLayout, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
+    QProgressBar, QSlider, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
+)
+from .settings_widgets import (
+    AudioDrop, Choice, ElidedLabel, Stepper, STYLE, Switch, VelviEye, VoiceMark, WaveArt, button,
+    icon, label, row, scroll_page, section,
 )
 import sounddevice as sd
 
 from ..config import (
-    CODEC,
     CPU_THREADS,
     DEFAULT_PAUSE_TRIGGER,
     DEFAULT_READ_TRIGGER,
@@ -57,12 +42,10 @@ from ..voices import (
     save_recorded_voice,
 )
 
-log = logging.getLogger("velvi.settings")
-
 _TRIGGER_PRESETS = [
-    ("MB5 (Side Forward)", "mouse:xbutton2"),
-    ("MB4 (Side Back)", "mouse:xbutton1"),
-    ("Mouse Middle Button", "mouse:middle"),
+    ("MB5 · Forward", "mouse:xbutton2"),
+    ("MB4 · Back", "mouse:xbutton1"),
+    ("Middle click", "mouse:middle"),
     ("F6", "key:0x75"),
     ("F5", "key:0x74"),
     ("F7", "key:0x76"),
@@ -73,15 +56,16 @@ _TRIGGER_PRESETS = [
 
 
 class SettingsDialog(QDialog):
-    """Comprehensive dark 4-tab Settings Studio for Velvi."""
+    """Stage preferences until Save and manage local voices."""
 
     settings_saved = Signal(object, bool)  # (ReaderSettings, engine_reload_needed)
     reload_engine_requested = Signal()
 
     _sig_trigger_captured = Signal(str, object)  # (which, binding_or_none)
     _sig_prompt_voice_done = Signal(str, str)  # (path_or_empty, error_msg)
-    _sig_preview_status = Signal(str)
+    _sig_preview_ready = Signal(int, object, int, str)
     _sig_prompt_status = Signal(str)
+    _sig_prompt_progress = Signal(int)
 
     def __init__(
         self,
@@ -95,566 +79,529 @@ class SettingsDialog(QDialog):
         parent=None,
     ):
         super().__init__(parent)
-        self.setWindowTitle("Velvi Settings Studio")
-        self.setMinimumSize(620, 610)
+        self.setWindowTitle("Velvi Settings")
+        self.setMinimumSize(704, 480)
+        screen = self.screen().availableGeometry()
+        self.resize(min(846, screen.width() - 50), min(654, screen.height() - 72))
         self._original = replace(settings)
         self._presets = list(presets)
         self._engine = engine
         self._hooks = hooks
         self._on_reset_positions = on_reset_positions
+        self._reset_pending = False
         self._normalizer_mode = normalizer_mode
         self._selected_voice = settings.voice
-        self._read_trigger = settings.read_trigger
-        self._pause_trigger = settings.pause_trigger
-        self._capturing_which: str | None = None
+        self._capturing_which = None
         self._mic = MicRecorder()
         self._prompt_busy = False
+        self._preview_id = 0
+        self._preview_source = None
+        self._playing = False
 
         self._sig_trigger_captured.connect(self._on_trigger_captured)
         self._sig_prompt_voice_done.connect(self._on_prompt_voice_done)
-        self._sig_preview_status.connect(self._set_voice_status)
-        self._sig_prompt_status.connect(lambda m: self._prompt_status.setText(m))
-
+        self._sig_preview_ready.connect(self._play_preview)
         self._mic_timer = QTimer(self)
         self._mic_timer.setInterval(33)
         self._mic_timer.timeout.connect(self._update_mic_meter)
 
-        self._apply_stylesheet()
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(16, 14, 16, 14)
-        root.setSpacing(12)
-
-        hdr = QLabel("Velvi Settings Studio")
-        hdr.setStyleSheet("font-size: 18px; font-weight: 700; color: #FFFFFF;")
-        root.addWidget(hdr)
-
-        self._tabs = QTabWidget()
-        self._tabs.addTab(self._build_voices_tab(), "Voices & Cloning")
-        self._tabs.addTab(self._build_triggers_tab(), "Controls & Triggers")
-        self._tabs.addTab(self._build_playback_tab(), "Playback & UI")
-        self._tabs.addTab(self._build_engine_tab(), "Engine")
-        root.addWidget(self._tabs, 1)
-
-        # Footer action bar
-        footer = QHBoxLayout()
-        footer.addStretch(1)
-        cancel_btn = QPushButton("Cancel")
-        cancel_btn.clicked.connect(self.reject)
-        save_btn = QPushButton("Save & Apply")
-        save_btn.setObjectName("PrimaryBtn")
-        save_btn.clicked.connect(self._on_save)
-        footer.addWidget(cancel_btn)
-        footer.addWidget(save_btn)
-        root.addLayout(footer)
-
+        self.setStyleSheet(STYLE)
+        root = QHBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        rail = QFrame()
+        rail.setObjectName("Rail")
+        rail.setFixedWidth(180)
+        nav = QVBoxLayout(rail)
+        nav.setContentsMargins(0, 22, 0, 12)
+        nav.setSpacing(5)
+        brand = QHBoxLayout()
+        brand.setContentsMargins(20, 0, 0, 0)
+        brand.addWidget(VelviEye())
+        brand.addWidget(label("Velvi", "Brand"), 1)
+        nav.addLayout(brand)
+        nav.addSpacing(24)
+        self._tabs = QStackedWidget()
+        self._nav = QButtonGroup(self)
+        for idx, (name, glyph, page) in enumerate((
+            ("Voices", "voices", self._build_voices_tab()),
+            ("Shortcuts", "keys", self._build_triggers_tab()),
+            ("Playback", "playback", self._build_playback_tab()),
+            ("Engine", "engine", self._build_engine_tab()),
+        )):
+            self._tabs.addWidget(page)
+            btn = button("  " + name, None, "Nav", glyph)
+            btn.setFixedWidth(154)
+            btn.setCheckable(True)
+            self._nav.addButton(btn, idx)
+            nav.addWidget(btn, alignment=Qt.AlignHCenter)
+        self._nav.button(0).setChecked(True)
+        self._nav.idClicked.connect(self._select_page)
+        self._tabs.currentChanged.connect(self._page_changed)
+        nav.addStretch()
+        art = WaveArt()
+        art.setFixedHeight(102)
+        nav.addWidget(art)
+        root.addWidget(rail)
+        main = QVBoxLayout()
+        main.setContentsMargins(28, 24, 20, 0)
+        main.setSpacing(12)
+        main.addWidget(self._tabs, 1)
+        footer = QFrame()
+        footer.setObjectName("Footer")
+        bar = QHBoxLayout(footer)
+        bar.setContentsMargins(0, 15, 7, 16)
+        bar.setSpacing(10)
+        self._notice = label("", "Notice")
+        self._notice.setWordWrap(True)
+        bar.addWidget(self._notice, 1)
+        bar.addWidget(button("Cancel", self.reject, "Ghost"))
+        self._save = button("Save changes", self._on_save, "Primary")
+        bar.addWidget(self._save)
+        main.addWidget(footer)
+        root.addLayout(main, 1)
         self._refresh_voice_list()
+        for widget in self.findChildren(QWidget):
+            if isinstance(widget, (QSpinBox, QDoubleSpinBox, QSlider)):
+                widget.valueChanged.connect(self._update_actions)
+            elif isinstance(widget, Switch):
+                widget.toggled.connect(self._update_actions)
+            elif isinstance(widget, Choice):
+                widget.currentIndexChanged.connect(self._update_actions)
+        self._update_actions()
 
-    def _apply_stylesheet(self) -> None:
-        self.setStyleSheet(
-            """
-            QDialog {
-                background-color: #12171F;
-                color: #DCE7F5;
-                font-family: "Segoe UI";
-                font-size: 12.5px;
-            }
-            QLabel { color: #C9D8EB; }
-            QTabWidget::pane {
-                border: 1px solid #28364A;
-                border-radius: 10px;
-                background-color: #161D28;
-                padding: 10px;
-            }
-            QTabBar::tab {
-                background: #1A2331;
-                color: #9FB6D1;
-                border: 1px solid #28364A;
-                border-bottom: none;
-                border-top-left-radius: 8px;
-                border-top-right-radius: 8px;
-                padding: 7px 14px;
-                margin-right: 4px;
-                font-weight: 600;
-            }
-            QTabBar::tab:selected {
-                background: #161D28;
-                color: #FFFFFF;
-                border-color: #388CE8;
-            }
-            QGroupBox {
-                border: 1px solid #2A384D;
-                border-radius: 9px;
-                margin-top: 10px;
-                padding: 10px 10px 8px 10px;
-                font-weight: 700;
-                color: #82C4FF;
-            }
-            QGroupBox::title {
-                subcontrol-origin: margin;
-                left: 10px;
-                padding: 0 5px;
-            }
-            QLineEdit, QComboBox, QDoubleSpinBox, QSpinBox, QListWidget {
-                background-color: #1B2432;
-                color: #EAF2FD;
-                border: 1px solid #304156;
-                border-radius: 7px;
-                padding: 5px 8px;
-            }
-            QListWidget::item {
-                padding: 5px 8px;
-                border-radius: 5px;
-            }
-            QListWidget::item:selected {
-                background-color: #196EC4;
-                color: #FFFFFF;
-            }
-            QCheckBox { color: #DCE7F5; spacing: 8px; }
-            QPushButton {
-                background-color: #213044;
-                color: #E4F0FF;
-                border: 1px solid #385170;
-                border-radius: 7px;
-                padding: 5px 12px;
-                font-weight: 600;
-            }
-            QPushButton:hover { background-color: #2B405A; }
-            QPushButton:disabled { color: #6E8299; background-color: #1A2330; border-color: #263344; }
-            QPushButton#PrimaryBtn {
-                background-color: #0D8AE8;
-                border-color: #2E9FF5;
-                color: #FFFFFF;
-                padding: 6px 16px;
-            }
-            QPushButton#PrimaryBtn:hover { background-color: #1C98F5; }
-            QPushButton#DangerBtn {
-                background-color: #4D2228;
-                border-color: #7D333D;
-                color: #FFD7DC;
-            }
-            QPushButton#DangerBtn:hover { background-color: #6B2D35; }
-            QPushButton#RecordBtn {
-                background-color: #6E242D;
-                border-color: #B03A48;
-                color: #FFFFFF;
-            }
-            QProgressBar {
-                background-color: #1A222E;
-                border: 1px solid #2D3D52;
-                border-radius: 5px;
-                height: 12px;
-                text-align: center;
-            }
-            QProgressBar::chunk {
-                background-color: #2E9FF5;
-                border-radius: 4px;
-            }
-            QFrame#InfoCard {
-                background-color: #1B2432;
-                border: 1px solid #2D3E54;
-                border-radius: 9px;
-            }
-            """
-        )
+    def _select_page(self, index):
+        if index == 0 and self._tabs.currentIndex() == 0:
+            if not self._mic.recording and not self._prompt_busy:
+                self._show_create(False)
+        else:
+            self._tabs.setCurrentIndex(index)
 
-    # ---------------- Tab 1: Voices & Cloning ----------------
+    def _page_changed(self, index):
+        self._nav.button(index).setChecked(True)
+        if index == 0 and not self._mic.recording and not self._prompt_busy:
+            self._show_create(False)
+        if index != 1:
+            self._cancel_capture()
+        if index != 0:
+            self._stop_preview()
 
-    def _build_voices_tab(self) -> QWidget:
-        tab = QWidget()
-        lay = QVBoxLayout(tab)
-        lay.setSpacing(10)
+    @staticmethod
+    def _header(title, description, *actions):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(16)
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 8, 0)
+        words = QVBoxLayout()
+        words.setSpacing(4)
+        words.addWidget(label(title, "Heading"))
+        hint = label(description, "Hint")
+        hint.setWordWrap(True)
+        words.addWidget(hint)
+        header.addLayout(words, 1)
+        for action in actions:
+            header.addWidget(action)
+        layout.addLayout(header)
+        return page, layout
 
-        # Active voice row
-        active_row = QHBoxLayout()
-        self._active_voice_lbl = QLabel()
-        self._active_voice_lbl.setStyleSheet("font-weight: 700; color: #7CC2FF;")
-        active_row.addWidget(self._active_voice_lbl, 1)
-        prev_active_btn = QPushButton("▶ Preview Active")
-        prev_active_btn.clicked.connect(lambda: self._preview_voice(self._selected_voice))
-        active_row.addWidget(prev_active_btn)
-        lay.addLayout(active_row)
+    @staticmethod
+    def _choice(options, selected, width=None):
+        combo = Choice()
+        for title, key in options:
+            combo.addItem(title, key)
+        combo.setCurrentIndex(max(0, combo.findData(selected)))
+        if width:
+            combo.setFixedWidth(width)
+        return combo
 
-        # Search + Voice list
+    @staticmethod
+    def _number(low, high, step, value, suffix=""):
+        return Stepper(low, high, step, value, suffix)
+
+    def _build_voices_tab(self):
+        self._voice_pages = QStackedWidget()
+        self._add_voice = button("Add voice", lambda: self._show_create(True), "Accent", "add")
+        page, layout = self._header("Voices", "Choose a reading voice or preview a sample.", self._add_voice)
+        tools = QHBoxLayout()
+        tools.setContentsMargins(0, 0, 8, 0)
+        tools.setSpacing(8)
         self._voice_filter = QLineEdit()
-        self._voice_filter.setPlaceholderText("Filter custom clones and preset voices…")
-        self._voice_filter.textChanged.connect(self._refresh_voice_list)
-        lay.addWidget(self._voice_filter)
-
+        self._voice_filter.addAction(icon("search"), QLineEdit.LeadingPosition)
+        self._voice_filter.setClearButtonEnabled(True)
+        self._voice_filter.setPlaceholderText("Search voices")
+        self._voice_filter.setAccessibleName("Search voices")
+        self._voice_filter.textChanged.connect(self._filter_voices)
+        self._voice_kind = self._choice([("All voices", "all"), ("Built-in", "preset"), ("Custom", "custom")], "all", 133)
+        self._voice_kind.currentIndexChanged.connect(self._filter_voices)
+        tools.addWidget(self._voice_filter, 1)
+        tools.addWidget(self._voice_kind)
+        tools.addWidget(button("", lambda: self._open_path(resolve_voices_dir()), "Icon", "folder", "Open voices folder"))
+        layout.addLayout(tools)
+        self._voice_status = label("", "Notice")
+        self._voice_status.setWordWrap(True)
+        self._voice_status.hide()
+        layout.addWidget(self._voice_status)
         self._voice_list = QListWidget()
-        self._voice_list.setMinimumHeight(140)
-        self._voice_list.itemDoubleClicked.connect(lambda _it: self._use_selected_voice())
-        self._voice_list.currentItemChanged.connect(self._on_voice_list_selection)
-        lay.addWidget(self._voice_list, 1)
+        self._voice_list.setAccessibleName("Reading voice")
+        self._voice_list.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self._voice_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._voice_list.setSpacing(2)
+        self._voice_list.setFrameShape(QFrame.NoFrame)
+        self._voice_list.itemSelectionChanged.connect(self._on_voice_list_selection)
+        layout.addWidget(self._voice_list, 1)
+        self._empty = label("No matching voices. Try another name or filter.", "Hint")
+        self._empty.setAlignment(Qt.AlignCenter)
+        layout.addWidget(self._empty, 1)
+        self._voice_pages.addWidget(page)
+        self._voice_pages.addWidget(self._build_create())
+        return self._voice_pages
 
-        # List action row
-        act_row = QHBoxLayout()
-        self._use_voice_btn = QPushButton("Use Selected")
-        self._use_voice_btn.setObjectName("PrimaryBtn")
-        self._use_voice_btn.clicked.connect(self._use_selected_voice)
-        self._preview_btn = QPushButton("▶ Preview")
-        self._preview_btn.clicked.connect(self._preview_selected_voice)
-        open_dir_btn = QPushButton("Open Voices Folder")
-        open_dir_btn.clicked.connect(lambda: QDesktopServices.openUrl(f"file:///{resolve_voices_dir().as_posix()}"))
-        self._delete_voice_btn = QPushButton("Delete")
-        self._delete_voice_btn.setObjectName("DangerBtn")
-        self._delete_voice_btn.clicked.connect(self._delete_selected_voice)
-        act_row.addWidget(self._use_voice_btn)
-        act_row.addWidget(self._preview_btn)
-        act_row.addWidget(open_dir_btn)
-        act_row.addStretch(1)
-        act_row.addWidget(self._delete_voice_btn)
-        lay.addLayout(act_row)
-
-        self._voice_status = QLabel("")
-        self._voice_status.setStyleSheet("color: #93B5D9; font-size: 11.5px;")
-        lay.addWidget(self._voice_status)
-
-        # Clone New Voice (Import + Mic Recorder)
-        clone_box = QGroupBox("Clone a New Voice (3+ seconds recommended)")
-        c_lay = QVBoxLayout(clone_box)
-        c_row1 = QHBoxLayout()
+    def _build_create(self):
+        self._back_btn = button("Voices", lambda: self._show_create(False), "Ghost", "back")
+        page, layout = self._header("Add voice", "New voices are saved to your library on this device.", self._back_btn)
+        scroller, form = scroll_page()
+        layout.addWidget(scroller)
+        self._methods = QButtonGroup(self)
+        tabs = QHBoxLayout()
+        tabs.setSpacing(8)
+        for i, (name, glyph) in enumerate((("Import file", "folder"), ("Record", "mic"), ("Generate", "spark"))):
+            btn = button(name, None, "", glyph)
+            btn.setCheckable(True)
+            self._methods.addButton(btn, i)
+            tabs.addWidget(btn)
+        self._methods.button(0).setChecked(True)
+        form.addLayout(tabs)
+        section(form, "Voice name")
         self._clone_name = QLineEdit()
-        self._clone_name.setPlaceholderText("New voice name (e.g., my_voice)")
-        import_btn = QPushButton("Import Audio File…")
-        import_btn.clicked.connect(self._import_audio_clone)
-        c_row1.addWidget(self._clone_name, 1)
-        c_row1.addWidget(import_btn)
-        c_lay.addLayout(c_row1)
+        self._clone_name.setPlaceholderText("Optional name")
+        form.addWidget(self._clone_name)
+        self._forms = []
+        for index in range(3):
+            panel = QWidget()
+            body = QVBoxLayout(panel)
+            body.setContentsMargins(0, 20, 0, 0)
+            body.setSpacing(12)
+            if index == 0:
+                body.addWidget(AudioDrop(self._import_audio_clone, self._import_path))
+                note = label("For a clear clone, use at least 3 seconds of speech from one person.", "Hint")
+                note.setWordWrap(True)
+                body.addWidget(note)
+            elif index == 1:
+                body.addWidget(label("Speak naturally for 4–10 seconds in a quiet room.", "Hint"))
+                recording = QHBoxLayout()
+                self._mic_btn = button("Start recording", self._toggle_mic_recording, "Primary", "mic")
+                self._mic_timer_lbl = label("00:00")
+                self._mic_meter = QProgressBar()
+                self._mic_meter.setRange(0, 100)
+                self._mic_meter.setValue(0)
+                self._mic_meter.setTextVisible(False)
+                recording.addWidget(self._mic_btn)
+                recording.addWidget(self._mic_timer_lbl)
+                recording.addWidget(self._mic_meter, 1)
+                body.addLayout(recording)
+                self._discard = button("Discard recording", self._discard_recording, "Ghost")
+                self._discard.hide()
+                body.addWidget(self._discard, alignment=Qt.AlignLeft)
+            else:
+                body.addWidget(label("Describe the voice", "Title"))
+                self._gen_desc = QLineEdit()
+                self._gen_desc.setPlaceholderText("A warm, calm narrator with crisp diction")
+                body.addWidget(self._gen_desc)
+                self._gen_emotion = self._choice([(s.title(), s) for s in ("auto", "calm", "happy", "sad", "angry", "fearful", "surprise", "disgust")], "auto")
+                self._gen_gender = self._choice([(s.title(), s) for s in ("auto", "female", "male")], "auto")
+                self._gen_speed = self._number(0.5, 1.5, 0.05, 1, "×")
+                self._gen_pitch = self._number(-4, 4, 0.5, 0)
+                for pair in ((("Emotion", self._gen_emotion), ("Gender", self._gen_gender)),
+                             (("Speed", self._gen_speed), ("Pitch", self._gen_pitch))):
+                    line = QHBoxLayout()
+                    for title, field in pair:
+                        field.setAccessibleName(title)
+                        line.addWidget(label(title))
+                        line.addWidget(field, 1)
+                    body.addLayout(line)
+                self._gen_btn = button("Generate voice", self._generate_prompt_voice, "Primary", "spark")
+                body.addWidget(self._gen_btn, alignment=Qt.AlignLeft)
+                self._prompt_status = label("First use downloads about 640 MB of voice models.", "Hint")
+                self._prompt_status.setWordWrap(True)
+                self._sig_prompt_status.connect(self._prompt_status.setText)
+                self._prompt_progress = QProgressBar()
+                self._prompt_progress.setTextVisible(False)
+                self._prompt_progress.setFixedHeight(8)
+                self._prompt_progress.hide()
+                self._sig_prompt_progress.connect(self._show_prompt_progress)
+                body.addWidget(self._prompt_progress)
+                body.addWidget(self._prompt_status)
+            self._forms.append(panel)
+            panel.setVisible(index == 0)
+            form.addWidget(panel)
+        self._methods.idClicked.connect(self._show_method)
+        form.addStretch()
+        return page
 
-        mic_row = QHBoxLayout()
-        self._mic_btn = QPushButton("● Record Mic")
-        self._mic_btn.setObjectName("RecordBtn")
-        self._mic_btn.clicked.connect(self._toggle_mic_recording)
-        self._mic_timer_lbl = QLabel("00:00")
-        self._mic_timer_lbl.setMinimumWidth(42)
-        self._mic_meter = QProgressBar()
-        self._mic_meter.setRange(0, 100)
-        self._mic_meter.setValue(0)
-        self._mic_meter.setTextVisible(False)
-        mic_row.addWidget(self._mic_btn)
-        mic_row.addWidget(self._mic_timer_lbl)
-        mic_row.addWidget(self._mic_meter, 1)
-        c_lay.addLayout(mic_row)
-        lay.addWidget(clone_box)
+    def _show_method(self, index):
+        for i, panel in enumerate(self._forms):
+            panel.setVisible(i == index)
 
-        # AI Prompt Voice Generator
-        gen_box = QGroupBox("Generate New AI Voice from Text Prompt")
-        g_lay = QVBoxLayout(gen_box)
-        g_row1 = QHBoxLayout()
-        self._gen_name = QLineEdit()
-        self._gen_name.setPlaceholderText("Voice name")
-        self._gen_name.setMaximumWidth(130)
-        self._gen_desc = QLineEdit()
-        self._gen_desc.setPlaceholderText("e.g., warm calm narrator with crisp diction")
-        g_row1.addWidget(self._gen_name)
-        g_row1.addWidget(self._gen_desc, 1)
-        g_lay.addLayout(g_row1)
+    def _show_create(self, create):
+        if self._mic.recording:
+            self._discard_recording()
+        self._stop_preview()
+        self._voice_pages.setCurrentIndex(int(create))
+        self._update_actions()
 
-        g_row2 = QHBoxLayout()
-        self._gen_emotion = QComboBox()
-        self._gen_emotion.addItems(["(auto emotion)", "calm", "happy", "sad", "angry", "fearful", "surprise", "disgust"])
-        self._gen_gender = QComboBox()
-        self._gen_gender.addItems(["(auto gender)", "female", "male"])
-        self._gen_speed = QDoubleSpinBox()
-        self._gen_speed.setRange(0.5, 1.5)
-        self._gen_speed.setSingleStep(0.05)
-        self._gen_speed.setValue(1.0)
-        self._gen_speed.setPrefix("Spd ")
-        self._gen_pitch = QDoubleSpinBox()
-        self._gen_pitch.setRange(-4.0, 4.0)
-        self._gen_pitch.setSingleStep(0.5)
-        self._gen_pitch.setValue(0.0)
-        self._gen_pitch.setPrefix("Pitch ")
-        self._gen_btn = QPushButton("Generate Voice")
-        self._gen_btn.clicked.connect(self._generate_prompt_voice)
-        g_row2.addWidget(self._gen_emotion)
-        g_row2.addWidget(self._gen_gender)
-        g_row2.addWidget(self._gen_speed)
-        g_row2.addWidget(self._gen_pitch)
-        g_row2.addWidget(self._gen_btn)
-        g_lay.addLayout(g_row2)
+    @staticmethod
+    def _open_path(path):
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
-        self._prompt_status = QLabel("")
-        self._prompt_status.setStyleSheet("color: #93B5D9; font-size: 11px;")
-        g_lay.addWidget(self._prompt_status)
-        lay.addWidget(gen_box)
-        return tab
+    def _build_triggers_tab(self):
+        page, layout = self._header("Shortcuts", "Choose a preset or record a key or mouse button.",
+                                    button("Reset", self._reset_default_triggers, "Ghost", "reset"))
+        scroll, form = scroll_page()
+        layout.addWidget(scroll)
+        section(form, "Global shortcuts")
+        self._read_combo = self._make_trigger_combo(self._original.read_trigger)
+        self._pause_combo = self._make_trigger_combo(self._original.pause_trigger)
+        self._read_rec_btn = button("Record", lambda: self._begin_trigger_capture("read"))
+        self._pause_rec_btn = button("Record", lambda: self._begin_trigger_capture("pause"))
+        row(form, "Read or stop", self._read_combo, "Read selected text or dismiss Velvi.", self._read_rec_btn)
+        row(form, "Pause or resume", self._pause_combo, "Other apps also receive this shortcut.", self._pause_rec_btn)
+        self._capture_hint = label("", "Notice")
+        self._capture_hint.setWordWrap(True)
+        form.addWidget(self._capture_hint)
+        section(form, "Behavior")
+        self._swallow_combo = self._choice([("When reading", "when_active"), ("Always", "always"), ("Never", "never")],
+                                           self._original.read_swallow_mode, 172)
+        row(form, "Reserve the read shortcut", self._swallow_combo, "Prevent other apps from receiving the key or button.")
+        self._chk_earcons = Switch(self._original.earcons_enabled)
+        row(form, "Start and stop sounds", self._chk_earcons)
+        self._chk_dismiss = Switch(self._original.dismiss_on_finish)
+        row(form, "Hide the player when reading ends", self._chk_dismiss)
+        form.addStretch()
+        return page
 
-    # ---------------- Tab 2: Controls & Triggers ----------------
-
-    def _build_triggers_tab(self) -> QWidget:
-        tab = QWidget()
-        lay = QVBoxLayout(tab)
-        lay.setSpacing(12)
-
-        note = QLabel(
-            "Default triggers are MB5 (Side Forward) for Read/Stop and "
-            "MB4 (Side Back) for Pause/Resume. Click 'Record…' to bind "
-            "any mouse side button or keyboard key live."
-        )
-        note.setWordWrap(True)
-        note.setStyleSheet("color: #9FB5CE; font-size: 12px;")
-        lay.addWidget(note)
-
-        # Read / Stop group
-        read_box = QGroupBox("Read Selected Text / Stop & Dismiss")
-        rl = QHBoxLayout(read_box)
-        self._read_badge = QLabel(format_trigger_label(self._read_trigger))
-        self._read_badge.setStyleSheet("font-weight: 700; color: #FFFFFF; background: #1E324A; border-radius: 6px; padding: 5px 10px;")
-        self._read_combo = self._make_trigger_combo(self._read_trigger)
-        self._read_combo.currentIndexChanged.connect(lambda: self._on_trigger_combo("read"))
-        self._read_rec_btn = QPushButton("Record…")
-        self._read_rec_btn.clicked.connect(lambda: self._begin_trigger_capture("read"))
-        rl.addWidget(self._read_badge, 1)
-        rl.addWidget(self._read_combo)
-        rl.addWidget(self._read_rec_btn)
-        lay.addWidget(read_box)
-
-        # Pause / Resume group
-        pause_box = QGroupBox("Pause / Resume Toggle (Always passes through to Wispr Flow)")
-        pl = QHBoxLayout(pause_box)
-        self._pause_badge = QLabel(format_trigger_label(self._pause_trigger))
-        self._pause_badge.setStyleSheet("font-weight: 700; color: #FFFFFF; background: #1E324A; border-radius: 6px; padding: 5px 10px;")
-        self._pause_combo = self._make_trigger_combo(self._pause_trigger)
-        self._pause_combo.currentIndexChanged.connect(lambda: self._on_trigger_combo("pause"))
-        self._pause_rec_btn = QPushButton("Record…")
-        self._pause_rec_btn.clicked.connect(lambda: self._begin_trigger_capture("pause"))
-        pl.addWidget(self._pause_badge, 1)
-        pl.addWidget(self._pause_combo)
-        pl.addWidget(self._pause_rec_btn)
-        lay.addWidget(pause_box)
-
-        # Passthrough & feedback
-        opts_box = QGroupBox("Behavior")
-        ol = QFormLayout(opts_box)
-        self._swallow_combo = QComboBox()
-        self._swallow_combo.addItem("Swallow Read/Stop button while speaking (Recommended)", "when_active")
-        self._swallow_combo.addItem("Always swallow Read/Stop button", "always")
-        self._swallow_combo.addItem("Never swallow (always pass through)", "never")
-        sidx = self._swallow_combo.findData(self._original.read_swallow_mode)
-        self._swallow_combo.setCurrentIndex(max(0, sidx))
-        ol.addRow("Passthrough:", self._swallow_combo)
-
-        self._chk_earcons = QCheckBox("Play subtle start / stop earcon chimes")
-        self._chk_earcons.setChecked(self._original.earcons_enabled)
-        ol.addRow("", self._chk_earcons)
-
-        self._chk_dismiss = QCheckBox("Auto-dismiss overlay when reading finishes")
-        self._chk_dismiss.setChecked(self._original.dismiss_on_finish)
-        ol.addRow("", self._chk_dismiss)
-        lay.addWidget(opts_box)
-
-        self._capture_hint = QLabel("")
-        self._capture_hint.setStyleSheet("color: #7CC2FF; font-weight: 600;")
-        lay.addWidget(self._capture_hint)
-
-        reset_trig_btn = QPushButton("Reset Triggers to MB4 / MB5")
-        reset_trig_btn.clicked.connect(self._reset_default_triggers)
-        lay.addWidget(reset_trig_btn, alignment=Qt.AlignmentFlag.AlignLeft)
-        lay.addStretch(1)
-        return tab
-
-    # ---------------- Tab 3: Playback & UI ----------------
-
-    def _build_playback_tab(self) -> QWidget:
-        tab = QWidget()
-        form = QFormLayout(tab)
-        form.setVerticalSpacing(12)
-        form.setHorizontalSpacing(14)
-
-        self._speed_spin = QDoubleSpinBox()
-        self._speed_spin.setRange(0.5, 2.5)
-        self._speed_spin.setSingleStep(0.05)
-        self._speed_spin.setSuffix("×")
-        self._speed_spin.setValue(self._original.speed)
-        form.addRow("Default Speed:", self._speed_spin)
-
-        vol_row = QHBoxLayout()
-        self._vol_slider = QSlider(Qt.Orientation.Horizontal)
+    def _build_playback_tab(self):
+        page, layout = self._header("Playback", "Adjust how Velvi sounds and follows text.")
+        scroll, form = scroll_page()
+        layout.addWidget(scroll)
+        section(form, "Audio")
+        self._speed_spin = self._number(0.5, 2.5, 0.05, self._original.speed, "×")
+        row(form, "Reading speed", self._speed_spin)
+        self._vol_slider = QSlider(Qt.Horizontal)
         self._vol_slider.setRange(0, 100)
-        self._vol_slider.setValue(int(round(self._original.volume * 100)))
-        self._vol_lbl = QLabel(f"{self._vol_slider.value()}%")
-        self._vol_lbl.setMinimumWidth(38)
+        self._vol_slider.setFixedWidth(180)
+        self._vol_slider.setValue(round(self._original.volume * 100))
+        self._vol_lbl = label(f"{self._vol_slider.value()}%", "Title")
+        self._vol_lbl.setFixedWidth(42)
         self._vol_slider.valueChanged.connect(lambda v: self._vol_lbl.setText(f"{v}%"))
-        vol_row.addWidget(self._vol_slider, 1)
-        vol_row.addWidget(self._vol_lbl)
-        form.addRow("Default Volume:", vol_row)
+        row(form, "Volume", self._vol_slider, extra=self._vol_lbl)
+        section(form, "Follow along")
+        self._hl_combo = self._choice([("Word", "word"), ("Sentence", "sentence"), ("Off", "off")], self._original.highlight_mode, 170)
+        row(form, "Highlight", self._hl_combo)
+        self._style_combo = self._choice([("On the page", "on_screen"), ("Popup reader", "popup")], self._original.follow_style, 170)
+        self._style_row = row(form, "Show highlights", self._style_combo)
+        self._font_spin = self._number(10, 20, 1, self._original.reader_font_size, " pt")
+        self._font_row = row(form, "Reader text size", self._font_spin)
+        self._chk_autoscroll = Switch(self._original.auto_scroll)
+        self._scroll_row = row(form, "Auto-scroll with speech", self._chk_autoscroll)
+        self._style_combo.currentIndexChanged.connect(self._sync_playback)
+        self._hl_combo.currentIndexChanged.connect(self._sync_playback)
+        self._sync_playback()
+        section(form, "Windows")
+        self._chk_startup = Switch(self._original.start_with_windows)
+        row(form, "Start Velvi when I sign in", self._chk_startup)
+        self._position_btn = button("Reset positions", self._reset_positions)
+        row(form, "Player and reader windows", self._position_btn)
+        form.addStretch()
+        return page
 
-        self._hl_combo = QComboBox()
-        self._hl_combo.addItem("Word Highlight", "word")
-        self._hl_combo.addItem("Sentence Highlight", "sentence")
-        self._hl_combo.addItem("Off (Blob Only)", "off")
-        hidx = self._hl_combo.findData(self._original.highlight_mode)
-        self._hl_combo.setCurrentIndex(max(0, hidx))
-        form.addRow("Highlight Mode:", self._hl_combo)
+    def _sync_playback(self):
+        active = self._hl_combo.currentData() != "off"
+        self._style_row.setVisible(active)
+        self._font_row.setVisible(active and self._style_combo.currentData() == "popup")
+        self._scroll_row.setVisible(active)
 
-        self._style_combo = QComboBox()
-        self._style_combo.addItem("On-Screen Flow (Highlight directly on page)", "on_screen")
-        self._style_combo.addItem("Popup Reader Window (Floating text card)", "popup")
-        st_idx = self._style_combo.findData(self._original.follow_style)
-        self._style_combo.setCurrentIndex(max(0, st_idx))
-        form.addRow("Follow-Along Style:", self._style_combo)
-
-        self._font_spin = QSpinBox()
-        self._font_spin.setRange(10, 20)
-        self._font_spin.setSuffix(" pt")
-        self._font_spin.setValue(self._original.reader_font_size)
-        self._font_spin.setEnabled(self._original.follow_style == "popup")
-        self._style_combo.currentIndexChanged.connect(
-            lambda: self._font_spin.setEnabled(self._style_combo.currentData() == "popup")
-        )
-        form.addRow("Popup Font Size:", self._font_spin)
-
-        self._chk_autoscroll = QCheckBox("Auto-scroll reader overlay with active word")
-        self._chk_autoscroll.setChecked(self._original.auto_scroll)
-        form.addRow("", self._chk_autoscroll)
-
-        self._chk_startup = QCheckBox("Start automatically on Windows sign-in")
-        self._chk_startup.setChecked(self._original.start_with_windows)
-        form.addRow("", self._chk_startup)
-
-        reset_pos_btn = QPushButton("Reset Saved Blob & Reader Positions")
-        reset_pos_btn.clicked.connect(self._reset_positions)
-        form.addRow("", reset_pos_btn)
-        return tab
-
-    # ---------------- Tab 4: Engine & Diagnostics ----------------
-
-    def _build_engine_tab(self) -> QWidget:
-        tab = QWidget()
-        lay = QVBoxLayout(tab)
-        lay.setSpacing(12)
-
-        card = QFrame()
-        card.setObjectName("InfoCard")
-        cl = QVBoxLayout(card)
-        cl.setContentsMargins(14, 12, 14, 12)
-        hdr = QLabel("Runtime Status")
-        hdr.setStyleSheet("font-weight: 700; color: #7CC2FF;")
-        cl.addWidget(hdr)
-        info = QLabel(
-            f"Bundle: VelvetVoice Small (18M)  ·  Enhancement: LavaSR (CPU)\n"
-            f"Normalizer: Always ON ({self._normalizer_mode} accelerated)\n"
-            f"Models folder: {resolve_models_dir()}\n"
-            f"Voices folder: {resolve_voices_dir()}"
-        )
-        info.setStyleSheet("color: #A9BFD8; font-size: 11.5px; line-height: 1.45;")
+    def _build_engine_tab(self):
+        page, layout = self._header("Engine", "VelvetVoice Small   ·   Local speech   ·   " + self._normalizer_mode + " normalization",
+                                    button("Reload engine", lambda: self.reload_engine_requested.emit(), "", "reset"))
+        scroll, form = scroll_page()
+        layout.addWidget(scroll)
+        section(form, "Speech synthesis")
+        self._codec_combo = self._choice([("48 kHz + LavaSR", "48k"), ("24 kHz", "24k")], self._original.codec, 170)
+        row(form, "Audio quality", self._codec_combo, "Choose 24 kHz to reduce CPU usage.")
+        self._threads_spin = self._number(1, 8, 1, self._original.cpu_threads)
+        row(form, "CPU threads", self._threads_spin, "Threads available for speech synthesis.")
+        self._flow_gain_spin = self._number(0.5, 1.5, 0.05, self._original.flow_gain)
+        row(form, "Flow gain", self._flow_gain_spin, "The recommended value is 0.90.")
+        form.addSpacing(12)
+        actions = QHBoxLayout()
+        info = label("Saving these settings reloads the engine.", "Hint")
         info.setWordWrap(True)
-        cl.addWidget(info)
-        lay.addWidget(card)
+        actions.addWidget(info, 1)
+        actions.addWidget(button("Restore defaults", self._reset_engine_specs, "Ghost"))
+        form.addLayout(actions)
+        section(form, "Local files")
+        files = QHBoxLayout()
+        files.setSpacing(8)
+        files.addWidget(button("Models", lambda: self._open_path(resolve_models_dir()), "", "folder"))
+        files.addWidget(button("Voices", lambda: self._open_path(resolve_voices_dir()), "", "folder"))
+        files.addWidget(button("Open log", lambda: self._open_path(LOG_PATH)))
+        files.addStretch()
+        form.addLayout(files)
+        form.addStretch()
+        return page
 
-        tune_box = QGroupBox("Advanced Engine Parameters (changes trigger engine reload)")
-        fl = QFormLayout(tune_box)
-        self._flow_gain_spin = QDoubleSpinBox()
-        self._flow_gain_spin.setRange(0.5, 1.5)
-        self._flow_gain_spin.setSingleStep(0.05)
-        self._flow_gain_spin.setValue(self._original.flow_gain)
-        fl.addRow("Flow Gain:", self._flow_gain_spin)
+    def _set_voice_status(self, message):
+        self._voice_status.setText(message[:230])
+        self._voice_status.setToolTip(message)
+        self._voice_status.setVisible(bool(message))
 
-        self._threads_spin = QSpinBox()
-        self._threads_spin.setRange(1, 8)
-        self._threads_spin.setValue(self._original.cpu_threads)
-        fl.addRow("CPU Threads:", self._threads_spin)
+    def _filter_voices(self):
+        query = self._voice_filter.text().strip().casefold().replace("_", " ")
+        kind = self._voice_kind.currentData()
+        matches = 0
+        for i in range(self._voice_list.count()):
+            item = self._voice_list.item(i)
+            entry = item.data(Qt.UserRole)
+            visible = (kind == "all" or kind == entry.kind) and query in entry.label.replace("_", " ").casefold()
+            item.setHidden(not visible)
+            matches += int(visible)
+        self._empty.setVisible(not matches)
+        self._voice_list.setVisible(bool(matches))
 
-        self._codec_combo = QComboBox()
-        self._codec_combo.addItem("48 kHz + LavaSR (Recommended)", "48k")
-        self._codec_combo.addItem("24 kHz (Slightly lighter)", "24k")
-        cidx = self._codec_combo.findData(self._original.codec)
-        self._codec_combo.setCurrentIndex(max(0, cidx))
-        fl.addRow("Codec:", self._codec_combo)
-        lay.addWidget(tune_box)
+    def _refresh_voice_list(self):
+        view = self._voice_list
+        view.blockSignals(True)
+        view.clear()
+        self._voice_rows = {}
+        entries = list_custom_voices()
+        entries.extend(VoiceEntry(s, s.capitalize(), s, "preset") for s in self._presets)
+        entries.sort(key=lambda e: os.path.normcase(e.source) != os.path.normcase(self._selected_voice))
+        def display_name(entry):
+            name = re.sub(r"_[0-9a-f]{6,8}$", "", entry.label).replace("_", " ")
+            return name[:1].upper() + name[1:]
 
-        btn_row = QHBoxLayout()
-        reset_spec_btn = QPushButton("Reset Recommended Specs")
-        reset_spec_btn.clicked.connect(self._reset_engine_specs)
-        open_log_btn = QPushButton("Open Log File")
-        open_log_btn.clicked.connect(lambda: QDesktopServices.openUrl(f"file:///{LOG_PATH.as_posix()}"))
-        reload_btn = QPushButton("Reload Engine Now")
-        reload_btn.clicked.connect(self.reload_engine_requested.emit)
-        btn_row.addWidget(reset_spec_btn)
-        btn_row.addWidget(open_log_btn)
-        btn_row.addStretch(1)
-        btn_row.addWidget(reload_btn)
-        lay.addLayout(btn_row)
-        lay.addStretch(1)
-        return tab
-
-    # ---------------- Voice helpers ----------------
-
-    def _set_voice_status(self, msg: str) -> None:
-        self._voice_status.setText(msg)
-
-    def _refresh_voice_list(self) -> None:
-        q = (self._voice_filter.text() or "").strip().lower()
-        self._voice_list.clear()
-
-        active_name = Path(self._selected_voice).stem if Path(self._selected_voice).suffix else self._selected_voice
-        self._active_voice_lbl.setText(f"Active voice: {active_name}")
-
-        custom_entries = list_custom_voices()
-        for entry in custom_entries:
-            if q and q not in entry.label.lower():
-                continue
-            dur_txt = f"{entry.duration_s:.1f}s" if entry.duration_s is not None else "?"
-            size_txt = f"{entry.size_kb:.0f} KB" if entry.size_kb is not None else ""
-            tag = "Clone" if entry.managed else "Library Clone"
-            item = QListWidgetItem(f"[{tag}]  {entry.label}   ({dur_txt} · {size_txt})")
-            item.setData(Qt.ItemDataRole.UserRole, entry)
-            self._voice_list.addItem(item)
+        counts = Counter(map(display_name, entries))
+        for entry in entries:
+            name = display_name(entry)
+            meta = "Built-in" if entry.kind == "preset" else ("Custom" if entry.managed else "Library")
+            if entry.duration_s is not None:
+                meta += f"  ·  {entry.duration_s:.1f} s"
+            if counts[name] > 1 and "_" in entry.label:
+                meta += "  ·  " + entry.label.rsplit("_", 1)[-1]
+            item = QListWidgetItem()
+            item.setData(Qt.UserRole, entry)
+            item.setData(Qt.AccessibleTextRole, name)
+            item.setSizeHint(QSize(1, 60))
+            view.addItem(item)
+            frame = QFrame()
+            frame.setObjectName("Voice")
+            frame.setCursor(Qt.PointingHandCursor)
+            line = QHBoxLayout(frame)
+            line.setContentsMargins(13, 5, 13, 5)
+            line.setSpacing(12)
+            line.addWidget(VoiceMark(entry.label))
+            names = QVBoxLayout()
+            names.setSpacing(0)
+            title = ElidedLabel(name)
+            title.setObjectName("Title")
+            title.setToolTip(entry.source)
+            names.addWidget(title)
+            names.addWidget(label(meta, "Hint"))
+            line.addLayout(names, 1)
+            if entry.managed:
+                delete = button("", lambda checked=False, e=entry: self._delete_voice(e), "Delete", "trash", "Delete " + name)
+                line.addWidget(delete)
+            check = label()
+            check.setPixmap(icon("check", "#82beff").pixmap(QSize(20, 20)))
+            line.addWidget(check)
+            play = button("", lambda checked=False, src=entry.source: self._preview_voice(src),
+                          "Play", "play", "Preview " + name)
+            line.addWidget(play)
+            view.setItemWidget(item, frame)
+            self._voice_rows[entry.source] = (frame, check, play)
             if os.path.normcase(entry.source) == os.path.normcase(self._selected_voice):
-                self._voice_list.setCurrentItem(item)
+                view.setCurrentItem(item)
+        view.blockSignals(False)
+        self._filter_voices()
+        self._sync_rows()
 
-        for preset in self._presets:
-            if q and q not in preset.lower():
-                continue
-            entry = VoiceEntry(name=preset, label=preset, source=preset, kind="preset", managed=False)
-            item = QListWidgetItem(f"[Preset]  {preset}")
-            item.setData(Qt.ItemDataRole.UserRole, entry)
-            self._voice_list.addItem(item)
-            if preset == self._selected_voice:
-                self._voice_list.setCurrentItem(item)
+    def _sync_rows(self):
+        for source, (frame, check, play) in self._voice_rows.items():
+            chosen = os.path.normcase(source) == os.path.normcase(self._selected_voice)
+            if frame.property("chosen") != chosen:
+                frame.setProperty("chosen", chosen)
+                frame.style().unpolish(frame)
+                frame.style().polish(frame)
+                check.setVisible(chosen)
+            playing = source == self._preview_source
+            frame.findChild(VoiceMark).set_playing(playing and self._playing)
+            play.setIcon(icon("stop" if playing else "play", "#eaf2ff", 16))
+            action = "Stop preview" if playing else f"Preview {Path(source).stem}"
+            play.setToolTip(action)
+            play.setAccessibleName(action)
 
-        self._on_voice_list_selection()
+    def _on_voice_list_selection(self):
+        items = self._voice_list.selectedItems()
+        if items:
+            self._selected_voice = items[0].data(Qt.UserRole).source
+            self._set_voice_status("")
+            self._sync_rows()
+            self._update_actions()
 
-    def _on_voice_list_selection(self) -> None:
-        item = self._voice_list.currentItem()
-        entry: VoiceEntry | None = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
-        self._use_voice_btn.setEnabled(entry is not None)
-        self._preview_btn.setEnabled(entry is not None)
-        self._delete_voice_btn.setEnabled(bool(entry and entry.managed))
+    def _stop_preview(self):
+        self._preview_id += 1
+        self._preview_source = None
+        if self._playing:
+            sd.stop()
+            self._playing = False
+        self._sync_rows()
 
-    def _use_selected_voice(self) -> None:
-        item = self._voice_list.currentItem()
-        if item is None:
+    def _preview_voice(self, source):
+        stopping = source == self._preview_source
+        self._stop_preview()
+        self._set_voice_status("")
+        if stopping:
             return
-        entry: VoiceEntry = item.data(Qt.ItemDataRole.UserRole)
-        self._selected_voice = entry.source
-        self._active_voice_lbl.setText(f"Active voice: {entry.label}")
-        self._set_voice_status(f"Selected '{entry.label}'. Click Save & Apply to switch.")
-
-    def _preview_selected_voice(self) -> None:
-        item = self._voice_list.currentItem()
-        if item is None:
+        if not self._engine:
+            self._set_voice_status("Voice previews are unavailable.")
             return
-        entry: VoiceEntry = item.data(Qt.ItemDataRole.UserRole)
-        self._preview_voice(entry.source)
+        self._preview_source = source
+        self._sync_rows()
+        token = self._preview_id
 
-    def _preview_voice(self, source: str) -> None:
-        if self._engine is None:
-            return
-        self._set_voice_status("Playing preview…")
-
-        def worker() -> None:
+        def worker():
             try:
-                pcm, sr = self._engine.preview_voice(source)
-                sd.stop()
-                sd.play(pcm, sr)
-                self._sig_preview_status.emit("Preview playing.")
+                pcm, rate = self._engine.preview_voice(source)
+                self._sig_preview_ready.emit(token, pcm, rate, "")
             except Exception as exc:
-                self._sig_preview_status.emit(f"Preview failed: {exc}")
+                self._sig_preview_ready.emit(token, None, 0, str(exc))
 
         threading.Thread(target=worker, name="VelviPreview", daemon=True).start()
+
+    def _play_preview(self, token, pcm, rate, error):
+        if token != self._preview_id:
+            return
+        try:
+            if error:
+                raise RuntimeError(error)
+            sd.play(pcm, rate)
+            self._playing = True
+            self._sync_rows()
+            QTimer.singleShot(int(1000 * len(pcm) / rate) + 250,
+                              lambda: self._stop_preview() if token == self._preview_id else None)
+        except Exception as exc:
+            self._stop_preview()
+            self._set_voice_status(f"Preview failed — {exc}")
+
+    def _added(self, source):
+        self._selected_voice = source
+        self._voice_filter.clear()
+        self._voice_kind.setCurrentIndex(0)
+        self._refresh_voice_list()
+        self._set_voice_status("Voice added. Save changes to use it for reading.")
+        self._show_create(False)
 
     def _import_audio_clone(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -665,12 +612,13 @@ class SettingsDialog(QDialog):
         )
         if not path:
             return
+        self._import_path(path)
+
+    def _import_path(self, path):
         try:
             entry = import_voice_file(path, self._clone_name.text().strip())
             self._clone_name.clear()
-            self._selected_voice = entry.source
-            self._refresh_voice_list()
-            self._set_voice_status(f"Imported & selected '{entry.label}' ({entry.duration_s:.1f}s).")
+            self._added(entry.source)
         except Exception as exc:
             QMessageBox.warning(self, "Import Failed", str(exc))
 
@@ -678,25 +626,32 @@ class SettingsDialog(QDialog):
         if not self._mic.recording:
             try:
                 self._mic.start()
-                self._mic_btn.setText("■ Stop & Save")
+                self._mic_btn.setText("Stop and save")
+                self._mic_btn.setIcon(icon("stop"))
+                self._discard.show()
                 self._mic_timer.start()
-                self._set_voice_status("Recording microphone… speak naturally for 4–10 seconds.")
+                self._update_actions()
             except Exception as exc:
                 QMessageBox.warning(self, "Microphone Error", f"Could not start recording:\n{exc}")
         else:
-            self._mic_timer.stop()
-            pcm = self._mic.stop()
-            self._mic_btn.setText("● Record Mic")
-            self._mic_meter.setValue(0)
-            self._mic_timer_lbl.setText("00:00")
+            pcm = self._discard_recording()
             try:
                 entry = save_recorded_voice(pcm, self._mic.sample_rate, self._clone_name.text().strip())
                 self._clone_name.clear()
-                self._selected_voice = entry.source
-                self._refresh_voice_list()
-                self._set_voice_status(f"Saved & selected recording '{entry.label}' ({entry.duration_s:.1f}s).")
+                self._added(entry.source)
             except Exception as exc:
                 QMessageBox.warning(self, "Recording Too Short", str(exc))
+
+    def _discard_recording(self):
+        self._mic_timer.stop()
+        pcm = self._mic.stop()
+        self._mic_btn.setText("Start recording")
+        self._mic_btn.setIcon(icon("mic"))
+        self._mic_meter.setValue(0)
+        self._mic_timer_lbl.setText("00:00")
+        self._discard.hide()
+        self._update_actions()
+        return pcm
 
     def _update_mic_meter(self) -> None:
         if not self._mic.recording:
@@ -706,31 +661,40 @@ class SettingsDialog(QDialog):
         lvl = int(min(100.0, self._mic.rms * 380.0))
         self._mic_meter.setValue(lvl)
 
-    def _delete_selected_voice(self) -> None:
-        item = self._voice_list.currentItem()
-        if item is None:
-            return
-        entry: VoiceEntry = item.data(Qt.ItemDataRole.UserRole)
+    def _delete_voice(self, entry):
         if not entry.managed:
             return
         reply = QMessageBox.question(
             self,
-            "Delete Custom Voice",
-            f"Delete '{entry.label}' from Velvi's managed voices folder?",
+            "Delete custom voice",
+            f"Permanently delete '{entry.label}' from your voices folder? This takes effect immediately.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
         try:
+            self._stop_preview()
             delete_managed_voice(entry.source)
             if os.path.normcase(self._selected_voice) == os.path.normcase(entry.source):
                 self._selected_voice = "anna"
             self._refresh_voice_list()
+            self._update_actions()
             self._set_voice_status(f"Deleted '{entry.label}'.")
         except Exception as exc:
             QMessageBox.warning(self, "Delete Failed", str(exc))
 
+    def _show_prompt_progress(self, percent: int) -> None:
+        self._prompt_progress.setRange(0, 0 if percent < 0 else 100)
+        if percent >= 0:
+            self._prompt_progress.setValue(percent)
+        self._prompt_progress.show()
+
     def _generate_prompt_voice(self) -> None:
-        if self._prompt_busy or self._engine is None:
+        if self._prompt_busy:
+            return
+        if self._engine is None:
+            self._prompt_status.setText("Voice generation is unavailable.")
             return
         desc = self._gen_desc.text().strip()
         if len(desc) < 3:
@@ -738,11 +702,15 @@ class SettingsDialog(QDialog):
             return
         self._prompt_busy = True
         self._gen_btn.setEnabled(False)
-        emotion = self._gen_emotion.currentText()
-        emotion = None if emotion.startswith("(") else emotion
-        gender = self._gen_gender.currentText()
-        gender = None if gender.startswith("(") else gender
-        name = self._gen_name.text().strip()
+        self._gen_btn.setText("Generating…")
+        self._prompt_status.setText("Preparing voice generator…")
+        self._show_prompt_progress(-1)
+        self._update_actions()
+        emotion = self._gen_emotion.currentData()
+        gender = self._gen_gender.currentData()
+        emotion = None if emotion == "auto" else emotion
+        gender = None if gender == "auto" else gender
+        name = self._clone_name.text().strip()
         speed = self._gen_speed.value()
         pitch = self._gen_pitch.value()
 
@@ -756,6 +724,7 @@ class SettingsDialog(QDialog):
                     speed=speed,
                     pitch=pitch,
                     on_status=lambda m: self._sig_prompt_status.emit(m),
+                    on_progress=self._sig_prompt_progress.emit,
                 )
                 self._sig_prompt_voice_done.emit(str(out_path), "")
             except Exception as exc:
@@ -764,91 +733,85 @@ class SettingsDialog(QDialog):
         threading.Thread(target=worker, name="VelviGenVoice", daemon=True).start()
 
     def _on_prompt_voice_done(self, path: str, err: str) -> None:
+        self._prompt_progress.hide()
         self._prompt_busy = False
         self._gen_btn.setEnabled(True)
+        self._gen_btn.setText("Generate voice")
+        self._update_actions()
         if err:
             self._prompt_status.setText(f"Generation failed: {err}")
             return
-        self._selected_voice = path
-        self._gen_name.clear()
-        self._refresh_voice_list()
-        self._prompt_status.setText(f"Created & selected '{Path(path).stem}'!")
+        self._clone_name.clear()
+        self._gen_desc.clear()
+        self._prompt_status.clear()
+        self._added(path)
 
     # ---------------- Trigger helpers ----------------
 
-    def _make_trigger_combo(self, current: str) -> QComboBox:
-        combo = QComboBox()
+    def _make_trigger_combo(self, current: str) -> Choice:
+        combo = Choice()
+        combo.setFixedWidth(182)
         for label, binding in _TRIGGER_PRESETS:
             combo.addItem(label, binding)
         idx = combo.findData(current.lower())
         if idx >= 0:
             combo.setCurrentIndex(idx)
         else:
-            combo.addItem(f"Custom: {format_trigger_label(current)}", current)
+            combo.addItem(format_trigger_label(current, short=True), current)
             combo.setCurrentIndex(combo.count() - 1)
         return combo
 
-    def _on_trigger_combo(self, which: str) -> None:
-        if which == "read":
-            val = str(self._read_combo.currentData())
-            self._read_trigger = val
-            self._read_badge.setText(format_trigger_label(val))
-        else:
-            val = str(self._pause_combo.currentData())
-            self._pause_trigger = val
-            self._pause_badge.setText(format_trigger_label(val))
+    def _cancel_capture(self):
+        if self._capturing_which:
+            self._hooks.cancel_capture()
+            self._on_trigger_captured(self._capturing_which, None)
 
-    def _begin_trigger_capture(self, which: str) -> None:
+    def _begin_trigger_capture(self, which):
         if self._hooks is None:
+            self._capture_hint.setText("Shortcut recording is unavailable.")
+            return
+        if self._capturing_which == which:
+            self._cancel_capture()
             return
         self._capturing_which = which
-        self._read_rec_btn.setText("Cancel" if which == "read" else "Record…")
-        self._pause_rec_btn.setText("Cancel" if which == "pause" else "Record…")
-        self._capture_hint.setText("Press any mouse side button or keyboard key (Esc to cancel)…")
+        self._read_rec_btn.setText("Cancel" if which == "read" else "Record")
+        self._pause_rec_btn.setText("Cancel" if which == "pause" else "Record")
+        self._capture_hint.setText("Press a key or mouse button. Esc cancels.")
         self._hooks.start_capture(lambda binding: self._sig_trigger_captured.emit(which, binding))
+        self._update_actions()
 
-    def _on_trigger_captured(self, which: str, binding: object) -> None:
-        self._capturing_which = None
-        self._read_rec_btn.setText("Record…")
-        self._pause_rec_btn.setText("Record…")
-        if binding is None:
-            self._capture_hint.setText("Capture cancelled.")
+    def _on_trigger_captured(self, which, binding):
+        if self._capturing_which != which:
             return
-        b = str(binding)
-        if which == "read":
-            self._read_trigger = b
-            self._read_badge.setText(format_trigger_label(b))
-            self._sync_combo_binding(self._read_combo, b)
-        else:
-            self._pause_trigger = b
-            self._pause_badge.setText(format_trigger_label(b))
-            self._sync_combo_binding(self._pause_combo, b)
-        self._capture_hint.setText(f"Bound to {format_trigger_label(b)}. Click Save & Apply to activate.")
+        self._capturing_which = None
+        self._read_rec_btn.setText("Record")
+        self._pause_rec_btn.setText("Record")
+        self._capture_hint.clear()
+        if binding:
+            combo = self._read_combo if which == "read" else self._pause_combo
+            self._sync_combo_binding(combo, str(binding))
+        self._update_actions()
 
-    def _sync_combo_binding(self, combo: QComboBox, binding: str) -> None:
+    def _sync_combo_binding(self, combo: Choice, binding: str) -> None:
         combo.blockSignals(True)
         idx = combo.findData(binding)
         if idx < 0:
-            combo.addItem(f"Custom: {format_trigger_label(binding)}", binding)
+            combo.addItem(format_trigger_label(binding, short=True), binding)
             idx = combo.count() - 1
         combo.setCurrentIndex(idx)
         combo.blockSignals(False)
 
     def _reset_default_triggers(self) -> None:
-        self._read_trigger = DEFAULT_READ_TRIGGER
-        self._pause_trigger = DEFAULT_PAUSE_TRIGGER
-        self._read_badge.setText(format_trigger_label(self._read_trigger))
-        self._pause_badge.setText(format_trigger_label(self._pause_trigger))
-        self._sync_combo_binding(self._read_combo, self._read_trigger)
-        self._sync_combo_binding(self._pause_combo, self._pause_trigger)
+        self._cancel_capture()
+        self._sync_combo_binding(self._read_combo, DEFAULT_READ_TRIGGER)
+        self._sync_combo_binding(self._pause_combo, DEFAULT_PAUSE_TRIGGER)
         self._swallow_combo.setCurrentIndex(0)
-        self._capture_hint.setText("Reset to MB5 (Read/Stop) and MB4 (Pause/Resume).")
+        self._update_actions()
 
-    def _reset_positions(self) -> None:
-        self._original.blob_pos = None
-        self._original.reader_rect = None
-        if self._on_reset_positions:
-            self._on_reset_positions()
+    def _reset_positions(self):
+        self._reset_pending = not self._reset_pending
+        self._position_btn.setText("Undo reset" if self._reset_pending else "Reset positions")
+        self._update_actions()
 
     def _reset_engine_specs(self) -> None:
         self._flow_gain_spin.setValue(FLOW_GAIN)
@@ -857,11 +820,11 @@ class SettingsDialog(QDialog):
 
     # ---------------- Save / Close ----------------
 
-    def _on_save(self) -> None:
+    def _pending_settings(self) -> ReaderSettings:
         updated = replace(self._original)
         updated.voice = self._selected_voice
-        updated.read_trigger = self._read_trigger
-        updated.pause_trigger = self._pause_trigger
+        updated.read_trigger = self._read_combo.currentData()
+        updated.pause_trigger = self._pause_combo.currentData()
         updated.read_swallow_mode = str(self._swallow_combo.currentData())
         updated.earcons_enabled = self._chk_earcons.isChecked()
         updated.dismiss_on_finish = self._chk_dismiss.isChecked()
@@ -875,7 +838,32 @@ class SettingsDialog(QDialog):
         updated.flow_gain = round(self._flow_gain_spin.value(), 2)
         updated.cpu_threads = int(self._threads_spin.value())
         updated.codec = str(self._codec_combo.currentData())
-        updated.sanitize()
+        if self._reset_pending:
+            updated.blob_pos = updated.reader_rect = None
+        return updated.sanitize()
+
+    def _update_actions(self):
+        state = self._pending_settings()
+        conflict = state.read_trigger != "none" and state.read_trigger == state.pause_trigger
+        dirty = state != self._original or self._reset_pending
+        busy = self._mic.recording or self._prompt_busy
+        for i in range(3):
+            self._methods.button(i).setEnabled(not busy)
+        for i in range(1, 4):
+            self._nav.button(i).setEnabled(not busy)
+        for field in (self._gen_desc, self._gen_gender, self._gen_emotion, self._gen_speed, self._gen_pitch):
+            field.setEnabled(not busy)
+        self._back_btn.setEnabled(not busy)
+        self._clone_name.setEnabled(not busy)
+        self._save.setEnabled(dirty and not conflict and not busy and not self._capturing_which)
+        self._notice.setText("Choose different keys in Shortcuts." if conflict else "Unsaved changes" if dirty else "")
+
+    def _on_save(self):
+        if not self._save.isEnabled():
+            return
+        updated = self._pending_settings()
+        if self._reset_pending and self._on_reset_positions:
+            self._on_reset_positions()
 
         engine_reload_needed = (
             abs(updated.flow_gain - self._original.flow_gain) > 1e-4
@@ -885,10 +873,9 @@ class SettingsDialog(QDialog):
         self.settings_saved.emit(updated, engine_reload_needed)
         self.accept()
 
-    def closeEvent(self, event) -> None:
-        if self._hooks is not None:
-            self._hooks.cancel_capture()
+    def done(self, result):
+        self._cancel_capture()
+        self._stop_preview()
         if self._mic.recording:
-            self._mic_timer.stop()
-            self._mic.stop()
-        super().closeEvent(event)
+            self._discard_recording()
+        super().done(result)

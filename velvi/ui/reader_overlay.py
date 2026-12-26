@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QCursor,
@@ -13,7 +13,6 @@ from PySide6.QtGui import (
     QFontMetricsF,
     QGuiApplication,
     QPainter,
-    QPen,
 )
 from PySide6.QtWidgets import (
     QHBoxLayout,
@@ -26,6 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..text_segments import TextSegment
+from .word_tint import paint_word_tint
 
 
 @dataclass
@@ -192,20 +192,11 @@ class WordFlowWidget(QWidget):
             for lw in self._seg_words[self._active_seg]:
                 p.drawRoundedRect(lw.rect.adjusted(-3.5, -2.0, 3.5, 2.0), 5.0, 5.0)
 
-        # 2. Hovered word seek-target pill
-        if self._hovered_key is not None and self._hovered_key in self._word_lookup:
-            hlw = self._word_lookup[self._hovered_key]
-            p.setPen(QPen(QColor(125, 195, 255, 190), 1.2))
-            p.setBrush(QColor(68, 158, 255, 62))
-            p.drawRoundedRect(hlw.rect.adjusted(-4.0, -2.0, 4.0, 2.0), 5.0, 5.0)
-
-        # 3. Active word highlight pill (when mode == 'word')
-        if self._highlight_mode == "word":
-            alw = self._word_lookup.get((self._active_seg, self._active_word))
-            if alw is not None:
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QColor(30, 146, 255, 215))
-                p.drawRoundedRect(alw.rect.adjusted(-4.5, -2.5, 4.5, 2.5), 5.5, 5.5)
+        active = (self._active_seg, self._active_word) if self._highlight_mode == "word" else None
+        if self._highlight_mode != "off" and self._hovered_key != active and self._hovered_key in self._word_lookup:
+            paint_word_tint(p, self._word_lookup[self._hovered_key].rect, hover=True)
+        if active in self._word_lookup:
+            paint_word_tint(p, self._word_lookup[active].rect)
 
         # 4. Crisp text pass
         for lw in self._laid_words:
@@ -281,6 +272,9 @@ class ReaderOverlayWidget(QWidget):
         self._auto_scroll = True
         self._user_scrolled_away = False
         self._programmatic_scroll = False
+        self._scroll_quiet = QTimer(self)
+        self._scroll_quiet.setSingleShot(True)
+        self._scroll_quiet.setInterval(180)
         self._last_auto_seg = -1
         self._last_auto_word = -1
         self._target_scroll_y: float | None = None
@@ -397,6 +391,8 @@ class ReaderOverlayWidget(QWidget):
 
         sb = self._scroll.verticalScrollBar()
         sb.valueChanged.connect(self._on_scroll_changed)
+        sb.sliderPressed.connect(self._manual_scroll)
+        sb.sliderReleased.connect(self._manual_scroll)
         self._scroll.viewport().installEventFilter(self)
 
         # Bottom-right resize grip
@@ -409,20 +405,25 @@ class ReaderOverlayWidget(QWidget):
         grip_row.addWidget(grip)
         card_layout.addLayout(grip_row)
 
+    def _manual_scroll(self) -> None:
+        self._user_scrolled_away = True
+        self._target_scroll_y = None
+        self._back_btn.show()
+        self._scroll_quiet.start()
+        self._flow.set_highlight_state("off", self._last_auto_seg, self._last_auto_word)
+        self._flow.set_hovered_word(None)
+
     def eventFilter(self, obj, event) -> bool:
         if obj is self._scroll.viewport() and event.type() == event.Type.Wheel:
-            self._user_scrolled_away = True
-            self._target_scroll_y = None
-            self._back_btn.show()
+            self._manual_scroll()
         return super().eventFilter(obj, event)
 
     def _on_scroll_changed(self, _value: int) -> None:
         if not self._programmatic_scroll and self._scroll.verticalScrollBar().isSliderDown():
-            self._user_scrolled_away = True
-            self._target_scroll_y = None
-            self._back_btn.show()
+            self._manual_scroll()
 
     def set_segments(self, segments: list[TextSegment]) -> None:
+        self._scroll_quiet.stop()
         self._user_scrolled_away = False
         self._target_scroll_y = None
         self._last_auto_seg = -1
@@ -451,6 +452,8 @@ class ReaderOverlayWidget(QWidget):
 
     def update_highlight(self, mode: str, seg_idx: int, word_idx: int, auto_scroll: bool) -> None:
         self._auto_scroll = auto_scroll
+        if self._scroll_quiet.isActive() or self._scroll.verticalScrollBar().isSliderDown():
+            mode = "off"
         self._flow.set_highlight_state(mode, seg_idx, word_idx)
 
         if seg_idx < 0 or word_idx < 0:

@@ -20,6 +20,8 @@ VK_CONTROL = 0x11
 VK_SHIFT = 0x10
 VK_MENU = 0x12
 VK_C = 0x43
+VK_RIGHT = 0x27
+KEYEVENTF_EXTENDEDKEY = 0x0001
 
 ULONG_PTR = ctypes.c_size_t
 
@@ -69,6 +71,11 @@ class INPUT(ctypes.Structure):
     ]
 
 
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.WindowFromPoint.argtypes = [wintypes.POINT]
+user32.WindowFromPoint.restype = wintypes.HWND
+user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+user32.GetAncestor.restype = wintypes.HWND
 user32.OpenClipboard.argtypes = [wintypes.HWND]
 user32.OpenClipboard.restype = wintypes.BOOL
 user32.CloseClipboard.restype = wintypes.BOOL
@@ -91,49 +98,86 @@ kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
 kernel32.GlobalAlloc.restype = wintypes.HANDLE
 
 
-def _capture_via_uia() -> str:
-    """Read selected text directly via Windows UI Automation (no clipboard touch)."""
+def _selected_range(control, source: int, pattern_id: int):
+    """Walk through nested Electron layout groups to the actual document."""
+    # The Codex transcript can be more than 16 parents above the composer.
+    for _ in range(48):
+        if control is None or user32.GetForegroundWindow() != source:
+            return None
+        try:
+            pattern = control.GetPattern(pattern_id)
+            if pattern:
+                ranges = pattern.GetSelection()
+                text = "\n".join(r.GetText(-1) or "" for r in ranges).strip()
+                if text:
+                    return pattern, ranges[0], text
+        except Exception:
+            pass
+        if control.NativeWindowHandle == source:
+            break
+        control = control.GetParentControl()
+    return None
+
+
+def _clear_range(source: int, pattern, selected) -> bool:
+    """Collapse the live range to its end. Chromium applies Select asynchronously."""
+    if user32.GetForegroundWindow() != source:
+        return False
+    selected.MoveEndpointByRange(0, selected, 1, waitTime=0)
+    if selected.GetText(1) or user32.GetForegroundWindow() != source:
+        return False
+    selected.Select(waitTime=0)
+    deadline = time.monotonic() + 0.32
+    while user32.GetForegroundWindow() == source:
+        if not any(r.GetText(1) for r in pattern.GetSelection()):
+            return True
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.015)
+    return False
+
+
+def _capture_via_uia(source: int, expected: str | None = None) -> tuple[str, bool]:
+    """Read and clear the source document's selection before using the clipboard."""
     try:
         import uiautomation as auto
 
         with auto.UIAutomationInitializerInThread():
-            ctrl = auto.GetFocusedControl()
-            if not ctrl:
-                return ""
-            # Check focused control and walk up a couple ancestors (covers Chromium/Electron quirks)
-            cur = ctrl
-            for _ in range(4):
-                if cur is None:
-                    break
+            match = _selected_range(auto.GetFocusedControl(), source, auto.PatternId.TextPattern)
+            if not match and user32.GetForegroundWindow() == source:
+                # Some hosts keep focus on a sibling editor or a toolbar.
+                # Only consider a pointer target within the source window.
+                point = wintypes.POINT()
+                if user32.GetCursorPos(ctypes.byref(point)):
+                    hwnd = user32.WindowFromPoint(point)
+                    if hwnd and user32.GetAncestor(hwnd, 2) == source:
+                        control = auto.ControlFromPoint(point.x, point.y)
+                        match = _selected_range(control, source, auto.PatternId.TextPattern)
+            if match:
+                pattern, selected, text = match
+                if expected is not None and text.split() != expected.split():
+                    return text, False
                 try:
-                    tp = cur.GetTextPattern()
-                    if tp is not None:
-                        ranges = tp.GetSelection()
-                        if ranges:
-                            parts = []
-                            for r in ranges:
-                                txt = r.GetText(-1)
-                                if txt:
-                                    parts.append(txt)
-                            joined = "\n".join(parts).strip()
-                            if joined:
-                                # Gently collapse selection on UIA-capable apps without destructive key presses
-                                try:
-                                    r0 = ranges[0]
-                                    r0.MoveEndpointByRange(1, r0, 0)
-                                    r0.Select()
-                                except Exception:
-                                    pass
-                                return joined
-                except Exception:
-                    pass
-                try:
-                    cur = cur.GetParentControl()
-                except Exception:
-                    break
+                    return text, _clear_range(source, pattern, selected)
+                except Exception as exc:
+                    log.debug("UIA selection collapse unavailable: %s", exc)
+                    return text, False
     except Exception as exc:
         log.debug("UIA capture skipped/failed: %s", exc)
-    return ""
+    return "", False
+
+
+def _collapse_selection(source: int) -> bool:
+    """Collapse a selection without clicking a link or editing the document."""
+    if not source or user32.GetForegroundWindow() != source:
+        return False
+    if any(_key_pressed(key) for key in (VK_CONTROL, VK_MENU, VK_SHIFT, 0x5B, 0x5C, 0x01)):
+        return False
+    inputs = (INPUT * 2)()
+    for event, flags in zip(inputs, (0, KEYEVENTF_KEYUP)):
+        event.type = INPUT_KEYBOARD
+        event.ki = KEYBDINPUT(wVk=VK_RIGHT, dwFlags=KEYEVENTF_EXTENDEDKEY | flags, dwExtraInfo=0x56454C56)
+    return user32.SendInput(2, inputs, ctypes.sizeof(INPUT)) == 2
 
 
 def _open_clipboard_retry(retries: int = 8, delay_s: float = 0.01) -> bool:
@@ -206,7 +250,7 @@ def _send_ctrl_c() -> None:
     user32.SendInput(4, inputs, ctypes.sizeof(INPUT))
 
 
-def _capture_via_clipboard() -> str:
+def _capture_via_clipboard(source: int) -> str:
     """Safely send Ctrl+C, poll clipboard sequence number, read Unicode text, and restore clipboard."""
     # Avoid Ctrl+Shift+C (DevTools) or Ctrl+Alt+C collisions
     deadline = time.monotonic() + 0.08
@@ -219,6 +263,8 @@ def _capture_via_clipboard() -> str:
 
     saved_text = _get_clipboard_text()
     seq_before = user32.GetClipboardSequenceNumber()
+    if user32.GetForegroundWindow() != source:
+        return ""
     _send_ctrl_c()
 
     changed = False
@@ -241,15 +287,33 @@ def _capture_via_clipboard() -> str:
     return captured.strip()
 
 
-def capture_selected_text() -> str:
-    """Capture currently selected text from any Windows app. Never returns stale clipboard data."""
-    text = _capture_via_uia()
-    if text:
-        log.info("Captured %d chars via UIA.", len(text))
-        return text
-    text = _capture_via_clipboard()
-    if text:
-        log.info("Captured %d chars via clipboard fallback.", len(text))
-    else:
+def capture_selected_text(source: int | None = None) -> str:
+    """Capture the read trigger's selection and clear it only on success."""
+    if source is None:
+        source = user32.GetForegroundWindow()
+    if not source or user32.GetForegroundWindow() != source:
+        return ""
+    text, collapsed = _capture_via_uia(source)
+    method = "UIA"
+    if not text and user32.GetForegroundWindow() == source:
+        text = _capture_via_clipboard(source)
+        method = "clipboard fallback"
+        if text and user32.GetForegroundWindow() == source:
+            # A Chromium renderer may only expose its selection after the
+            # initial accessibility query has activated the document provider.
+            current, collapsed = _capture_via_uia(source, expected=text)
+            if current and not collapsed and current.split() != text.split():
+                log.info("Selection changed since copy, leaving the new range intact.")
+                return text
+    if not text:
         log.info("No selected text captured.")
+        return ""
+    status = "verified" if collapsed else "unconfirmed"
+    if not collapsed:
+        try:
+            if _collapse_selection(source):
+                status = "key sent, unverified"
+        except Exception as exc:
+            log.debug("Could not dismiss source selection: %s", exc)
+    log.info("Captured %d chars via %s (deselection: %s).", len(text), method, status)
     return text

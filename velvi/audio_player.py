@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from collections import deque
+from dataclasses import dataclass
 import io
 import logging
 import math
 import threading
+import time
 import wave
 from typing import Callable
 
@@ -80,6 +83,15 @@ class EarconPlayer:
         self._play_async(self._stop_wav)
 
 
+@dataclass(frozen=True)
+class _OutputSpan:
+    start: float  # monotonic time the first sample reaches the device
+    end: float
+    segment: int
+    source_start: float
+    source_end: float
+
+
 class SegmentAudioPlayer:
     """Low-latency 48 kHz mono streaming player with cached pedalboard time-stretching and live FFT."""
 
@@ -112,14 +124,16 @@ class SegmentAudioPlayer:
         self._error_text: str = ""
         self._active_seg: int = 0
         self._sample_cursor: int = 0
+        self._output: deque[_OutputSpan] = deque(maxlen=256)
+        self._pending_word: int | None = None
         self._fade_gain: float = 1.0
         self._pause_pending: bool = False
         self._session_id: int = 0
 
-        # Live visualizer state updated on every audio block
-        self._vis_block = np.zeros(1024, dtype=np.float32)
-        self._vis_rms: float = 0.0
-        self._vis_bands: tuple[float, ...] = (0.0, 0.0, 0.0, 0.0, 0.0)
+        # Audio callbacks run ahead of the speakers. Timestamp each envelope
+        # with the same output clock used by the word highlighter.
+        self._vis_window = np.hanning(1024).astype(np.float32)
+        self._vis_frames: deque[tuple[float, float, tuple[float, ...]]] = deque(maxlen=160)
         self._finished_emitted: bool = False
 
         self._stream: sd.OutputStream | None = None
@@ -143,10 +157,16 @@ class SegmentAudioPlayer:
             self._state = "error"
             self._error_text = f"Audio error: {exc}"
 
+    def _clear_output_locked(self) -> None:
+        self._output.clear()
+        self._vis_frames.clear()
+
     def start_session(self, segments: list[TextSegment], session_id: int) -> None:
         with self._lock:
             self._session_id = session_id
             self._segments = segments
+            self._clear_output_locked()
+            self._pending_word = None
             self._raw_pcm.clear()
             self._stretched_cache.clear()
             self._stretch_inflight.clear()
@@ -157,8 +177,6 @@ class SegmentAudioPlayer:
             self._pause_pending = False
             self._finished_emitted = False
             self._error_text = ""
-            self._vis_rms = 0.0
-            self._vis_bands = (0.0, 0.0, 0.0, 0.0, 0.0)
             self._state = "preparing" if segments else "idle"
         self._ensure_stream()
 
@@ -166,6 +184,8 @@ class SegmentAudioPlayer:
         with self._lock:
             self._session_id += 1
             self._segments = []
+            self._clear_output_locked()
+            self._pending_word = None
             self._raw_pcm.clear()
             self._stretched_cache.clear()
             self._stretch_inflight.clear()
@@ -175,8 +195,6 @@ class SegmentAudioPlayer:
             self._state = "idle"
             self._error_text = ""
             self._pause_pending = False
-            self._vis_rms = 0.0
-            self._vis_bands = (0.0, 0.0, 0.0, 0.0, 0.0)
 
     def set_error(self, message: str) -> None:
         with self._lock:
@@ -278,18 +296,27 @@ class SegmentAudioPlayer:
         out.fill(0.0)
         notify_need: int | None = None
         notify_done = False
+        delay = 0.0
+        if _time_info is not None:
+            delay = _time_info.outputBufferDacTime - _time_info.currentTime
+            if not 0 <= delay < 3 or not _time_info.outputBufferDacTime:
+                delay = getattr(self._stream, "latency", 0.0)
+        dac_start = time.monotonic() + delay
 
         with self._lock:
             state = self._state
             if state != "playing" and not self._pause_pending:
-                self._vis_rms *= 0.72
-                self._vis_bands = tuple(b * 0.72 for b in self._vis_bands)
                 return
 
             gain = 0.0 if self._muted else self._volume
             written = 0
-            while written < frames:
+            # Only consume the samples actually played during a pause fade.
+            limit = min(frames, 240) if self._pause_pending else frames
+            while written < limit:
                 if self._active_seg >= len(self._segments):
+                    # Don't dismiss the reader while the last words are queued.
+                    if self._output and time.monotonic() < self._output[-1].end:
+                        break
                     self._state = "finished"
                     self._pause_pending = False
                     if not self._finished_emitted:
@@ -309,13 +336,29 @@ class SegmentAudioPlayer:
                 if self._active_seg + 1 < len(self._segments) and abs(self._speed - 1.0) > 1e-3:
                     self._enqueue_stretch_locked(self._active_seg + 1, self._speed)
 
+                if self._pending_word is not None:
+                    seg = self._segments[self._active_seg]
+                    start = seg.words[self._pending_word].start_s
+                    self._sample_cursor = round(len(pcm) * start / max(seg.duration_s, 1e-6))
+                    self._pending_word = None
                 avail = int(pcm.shape[0]) - self._sample_cursor
                 if avail <= 0:
                     self._active_seg += 1
                     self._sample_cursor = 0
                     continue
 
-                take = min(frames - written, avail)
+                take = min(limit - written, avail)
+                if _time_info is not None:
+                    # Save both sides of a sentence boundary, even within a single
+                    # block. Already queued audio retains its original stretch.
+                    seconds = self._segments[self._active_seg].duration_s / len(pcm)
+                    self._output.append(_OutputSpan(
+                        dac_start + written / self.sample_rate,
+                        dac_start + (written + take) / self.sample_rate,
+                        self._active_seg,
+                        self._sample_cursor * seconds,
+                        (self._sample_cursor + take) * seconds,
+                    ))
                 chunk = pcm[self._sample_cursor : self._sample_cursor + take]
                 out[written : written + take] = chunk
                 self._sample_cursor += take
@@ -338,18 +381,16 @@ class SegmentAudioPlayer:
 
             # Compute visualizer telemetry BEFORE applying user volume so creature stays expressive
             rms = float(np.sqrt(np.mean(out * out))) if out.size else 0.0
-            self._vis_rms = rms
-            if out.shape[0] == self._vis_block.shape[0]:
-                self._vis_block[:] = out
-                spec = np.abs(np.fft.rfft(self._vis_block * np.hanning(1024).astype(np.float32)))
+            bands = [0.0] * 5
+            if rms > 0.003 and out.shape == self._vis_window.shape:
+                spec = np.abs(np.fft.rfft(out * self._vis_window))
                 # 5 perceptual frequency bands spanning speech range (~80 Hz – 8 kHz)
                 b_edges = (2, 7, 16, 36, 80, 175)
-                bands = []
                 for i in range(5):
                     seg = spec[b_edges[i] : b_edges[i + 1]]
                     val = float(np.mean(seg)) / 26.0 if seg.size else 0.0
-                    bands.append(min(1.0, val))
-                self._vis_bands = tuple(bands)
+                    bands[i] = min(1.0, val)
+            self._vis_frames.append((dac_start, rms, tuple(bands)))
 
             out *= gain
 
@@ -372,6 +413,7 @@ class SegmentAudioPlayer:
                 self._state = "playing"
             elif self._state == "paused":
                 if self._active_seg >= len(self._segments):
+                    self._clear_output_locked()
                     self._active_seg = 0
                     self._sample_cursor = 0
                     self._finished_emitted = False
@@ -379,6 +421,7 @@ class SegmentAudioPlayer:
                 self._pause_pending = False
                 self._state = "playing"
             elif self._state == "finished":
+                self._clear_output_locked()
                 self._active_seg = 0
                 self._sample_cursor = 0
                 self._finished_emitted = False
@@ -396,6 +439,7 @@ class SegmentAudioPlayer:
                 return "paused"
             if self._state in ("paused", "finished"):
                 if self._state == "finished":
+                    self._clear_output_locked()
                     self._active_seg = 0
                     self._sample_cursor = 0
                     self._finished_emitted = False
@@ -443,6 +487,8 @@ class SegmentAudioPlayer:
                         self._enqueue_stretch_locked(self._active_seg + 1, new_speed)
                     if self._state == "playing" and (self._active_seg, new_speed) not in self._stretched_cache:
                         self._state = "buffering"
+                if self._state == "buffering" and self._get_pcm_locked(self._active_seg) is not None:
+                    self._state = "playing"
 
     def seek_to_time(self, target_s: float) -> None:
         """Seek to a timestamp (in displayed/speed-adjusted seconds)."""
@@ -485,10 +531,15 @@ class SegmentAudioPlayer:
             else:
                 local_base_s = 0.0
             need_seg = self._jump_locked(seg_idx, local_base_s)
+            if 0 <= word_idx < len(seg.words):
+                # Resolve against actual word timings and stretched length once ready.
+                self._pending_word = word_idx
         if need_seg is not None and self._on_need_segment is not None:
             self._on_need_segment(need_seg)
 
     def _jump_locked(self, seg_idx: int, local_base_s: float) -> int | None:
+        self._clear_output_locked()
+        self._pending_word = None
         self._active_seg = seg_idx
         self._finished_emitted = False
         self._pause_pending = False
@@ -510,7 +561,14 @@ class SegmentAudioPlayer:
 
     def get_visualizer_frame(self) -> tuple[float, tuple[float, ...]]:
         with self._lock:
-            return self._vis_rms, self._vis_bands
+            now = time.monotonic()
+            while len(self._vis_frames) > 1 and self._vis_frames[1][0] <= now:
+                self._vis_frames.popleft()
+            if self._vis_frames:
+                start, rms, bands = self._vis_frames[0]
+                if start <= now < start + len(self._vis_window) / self.sample_rate + 0.01:
+                    return rms, bands
+            return 0.0, (0.0,) * 5
 
     def get_timeline(self) -> dict:
         """Return a consistent snapshot of playback timeline, buffering, and active word."""
@@ -543,7 +601,11 @@ class SegmentAudioPlayer:
             ready_base_s = sum(s.duration_s for s in segs if s.index in self._raw_pcm)
             buffered_frac = ready_base_s / max(total_base_s, 1e-6)
 
-            active_seg = min(self._active_seg, len(segs) - 1)
+            now = time.monotonic()
+            while len(self._output) > 1 and self._output[1].start <= now:
+                self._output.popleft()
+            audible = self._output[0] if self._output else None
+            active_seg = audible.segment if audible else min(self._active_seg, len(segs) - 1)
             elapsed_base_s = sum(s.duration_s for s in segs[:active_seg])
             seg = segs[active_seg]
             local_base_s = 0.0
@@ -551,6 +613,13 @@ class SegmentAudioPlayer:
             if state == "finished":
                 elapsed_base_s = total_base_s
                 local_base_s = seg.duration_s
+            elif audible is not None:
+                fraction = max(0.0, min(1.0, (now - audible.start) / max(1e-9, audible.end - audible.start)))
+                local_base_s = audible.source_start + fraction * (audible.source_end - audible.source_start)
+                elapsed_base_s += local_base_s
+            elif self._pending_word is not None:
+                local_base_s = seg.words[self._pending_word].start_s
+                elapsed_base_s += local_base_s
             else:
                 pcm = (
                     self._raw_pcm.get(active_seg)
@@ -567,12 +636,12 @@ class SegmentAudioPlayer:
             elapsed_s = min(total_s, elapsed_base_s / speed)
             progress = elapsed_s / max(total_s, 1e-6)
 
-            active_word = 0
+            active_word = -1
             for idx, w in enumerate(seg.words):
-                if local_base_s >= w.start_s:
-                    active_word = idx
-                else:
+                if local_base_s + 1e-5 < w.start_s:
                     break
+                if w.end_s > w.start_s:
+                    active_word = idx
 
             return {
                 "state": state,

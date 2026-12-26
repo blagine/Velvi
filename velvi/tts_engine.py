@@ -17,16 +17,13 @@ import numpy as np
 import soundfile as sf
 
 from .config import (
-    BUNDLE_REL_PATH,
     CAPACITY,
     CODEC,
     CPU_THREADS,
     DEFAULT_VOICE,
     FALLBACK_PRESETS,
     FLOW_GAIN,
-    HF_REPO_ID,
     NORMALIZER_CTX,
-    NORMALIZER_REL_PATH,
     SAMPLE_RATE,
     VOICE_GEN_REFS_REL_PATH,
     VOICE_GEN_TRANSFORMS_REL_PATH,
@@ -34,6 +31,8 @@ from .config import (
     resolve_voices_dir,
 )
 from .text_segments import TextSegment, align_words_to_audio
+from .model_download import BASE, READER_MODELS, VOICE_MODELS, download, prepare_voice_weights
+from .word_alignment import WordAligner
 from .voices import slugify_voice_name
 
 log = logging.getLogger("velvi.engine")
@@ -151,26 +150,16 @@ class SynthesisSession:
                     self._synthesize_one(cursor)
                     cursor = cursor + 1
 
-            remaining = [i for i in range(len(self.segments)) if i not in self._normalized]
+            # Normalize just ahead of playback. A long selection must not
+            # delay sentence two or cause a seek to speak unnormalized text.
             batch_size = 8 if self.engine.normalizer_is_gpu else 1
-            for start in range(0, len(remaining), batch_size):
-                if self.cancel_event.is_set():
-                    return
-                self._ensure_normalized_batch(remaining[start : start + batch_size])
-                with self._lock:
-                    has_prio = self._priority_index is not None and self._priority_index not in self._done
-                if has_prio:
-                    nxt = self._next_segment(cursor or 0)
-                    if nxt is not None and not self.cancel_event.is_set():
-                        self._synthesize_one(nxt)
-                        cursor = nxt + 1
-
             while not self.cancel_event.is_set():
                 nxt = self._next_segment(cursor or 0)
                 if nxt is None:
                     break
                 if nxt not in self._normalized:
-                    self._ensure_normalized_batch([nxt])
+                    stop = min(nxt + batch_size, len(self.segments))
+                    self._ensure_normalized_batch(list(range(nxt, stop)))
                 if self.cancel_event.is_set():
                     return
                 self._synthesize_one(nxt)
@@ -186,13 +175,26 @@ class SynthesisSession:
         text = (seg.normalized_text or seg.speak_text).strip() or seg.speak_text.strip()
         t0 = time.perf_counter()
         pcm = self.engine.synthesize_sentence(text)
-        dt_ms = (time.perf_counter() - t0) * 1000.0
         if self.cancel_event.is_set():
             return
         align_words_to_audio(seg, pcm, sample_rate=self.engine.sample_rate)
+        aligner = self.engine.aligner
+        if aligner is not None:
+            try:
+                aligner.align(seg, pcm, self.engine.sample_rate)
+            except Exception as exc:
+                log.warning("Using estimated timing for segment %d: %s", idx, exc)
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        if self.cancel_event.is_set():
+            return
         with self._lock:
             self._done.add(idx)
         log.debug("Segment %d ready: %.2fs audio in %.0f ms", idx, len(pcm) / self.engine.sample_rate, dt_ms)
+        # The playback stream is always 48 kHz, including in the lighter codec mode.
+        if self.engine.sample_rate != SAMPLE_RATE:
+            import torch
+            from torchaudio.functional import resample
+            pcm = resample(torch.from_numpy(pcm), self.engine.sample_rate, SAMPLE_RATE).numpy()
         self._on_segment_ready(self.session_id, idx, pcm)
 
 
@@ -211,30 +213,32 @@ class VelvetEngine:
         self.codec: str = CODEC
         self.sample_rate: int = SAMPLE_RATE
         self.ready: bool = False
+        self.aligner: WordAligner | None = None
 
     def _ensure_models(self, on_status: Callable[[str], None] | None = None) -> tuple[Path, Path]:
-        from huggingface_hub import hf_hub_download
-
         models_dir, bundle_path, norm_path = resolve_model_paths()
-        if not bundle_path.is_file():
-            if on_status:
-                on_status("Downloading VelvetVoice small model...")
-            log.info("Downloading %s into %s", BUNDLE_REL_PATH, models_dir)
-            hf_hub_download(
-                repo_id=HF_REPO_ID,
-                filename=BUNDLE_REL_PATH.as_posix(),
-                local_dir=str(models_dir),
-            )
-        if not norm_path.is_file():
-            if on_status:
-                on_status("Downloading text normalizer...")
-            log.info("Downloading %s into %s", NORMALIZER_REL_PATH, models_dir)
-            hf_hub_download(
-                repo_id=HF_REPO_ID,
-                filename=NORMALIZER_REL_PATH.as_posix(),
-                local_dir=str(models_dir),
-            )
+        self._download_missing(models_dir, READER_MODELS, on_status)
         return bundle_path, norm_path
+
+    @staticmethod
+    def _download_missing(directory, models, on_status, on_progress=None):
+        for name, digest, title, size in models:
+            if (directory / name).is_file():
+                continue
+
+            def report(message):
+                if on_status:
+                    on_status(f"{title} · {message}")
+
+            def progress(done, total, rate):
+                percent = min(100, 100 * done // total)
+                report(f"{percent}% · {done / 1e6:.1f} of {total / 1e6:.1f} MB · {rate / 1e6:.1f} MB/s")
+                if on_progress:
+                    on_progress(percent)
+
+            if on_progress:
+                on_progress(-1)
+            download(BASE + name.as_posix(), directory / name, digest, size, report, progress)
 
     def _resolve_voice(self, voice: str) -> tuple[str, bool]:
         if is_custom_wav_path(voice):
@@ -326,6 +330,9 @@ class VelvetEngine:
                 on_status("Warming up...")
             _ = self.normalizer.normalize("Hi.")
             _ = self.tts.generate(["Hi."])
+            if self.aligner is None:
+                self.aligner = WordAligner.from_cache()
+                log.info("Word timing: %s", "local Wav2Vec2" if self.aligner else "estimated")
             self.ready = True
             log.info(
                 "Engine ready in %.2fs | norm=%s | voice=%s | bundle=small | %s LavaSR(CPU %dt) | flow_gain=%.2f",
@@ -387,24 +394,20 @@ class VelvetEngine:
         speed: float | None = None,
         pitch: float | None = None,
         on_status: Callable[[str], None] | None = None,
+        on_progress: Callable[[int], None] | None = None,
     ) -> Path:
         """Lazy-load VelvetVoice VoiceLibrary on-demand to create a text-prompted .wav clone, then unload it."""
-        from huggingface_hub import hf_hub_download
+        _bootstrap_llama_cuda_runtime()
         import torch
         from velvet_tts import controls as control
 
         models_dir, _, _ = resolve_model_paths()
         refs_path = models_dir / VOICE_GEN_REFS_REL_PATH
         trans_path = models_dir / VOICE_GEN_TRANSFORMS_REL_PATH
-        if not refs_path.is_file():
-            if on_status:
-                on_status("Downloading voice generator references...")
-            hf_hub_download(repo_id=HF_REPO_ID, filename=VOICE_GEN_REFS_REL_PATH.as_posix(), local_dir=str(models_dir))
-        if not trans_path.is_file():
-            if on_status:
-                on_status("Downloading voice generator transforms...")
-            hf_hub_download(repo_id=HF_REPO_ID, filename=VOICE_GEN_TRANSFORMS_REL_PATH.as_posix(), local_dir=str(models_dir))
-
+        self._download_missing(models_dir, VOICE_MODELS, on_status, on_progress)
+        prepare_voice_weights(on_status, on_progress)
+        if on_progress:
+            on_progress(-1)
         if on_status:
             on_status("Generating voice from prompt…")
 
@@ -488,3 +491,4 @@ class VelvetEngine:
                     pass
                 self.normalizer = None
             self.tts = None
+            self.aligner = None

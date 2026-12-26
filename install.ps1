@@ -44,9 +44,11 @@ if ($scriptDir -and (Test-Path (Join-Path $scriptDir "pyproject.toml")) -and (Te
         }
         New-Item -ItemType Directory -Force -Path (Split-Path $installDir) | Out-Null
         git clone https://github.com/blagine/Velvi.git $installDir
+        if ($LASTEXITCODE -ne 0) { throw "Could not clone Velvi." }
     } else {
         Write-Host "[2/5] Updating existing Velvi checkout at $installDir..." -ForegroundColor Yellow
         git -C $installDir pull --ff-only
+        if ($LASTEXITCODE -ne 0) { throw "Could not update Velvi." }
     }
 }
 
@@ -61,28 +63,20 @@ if (-not (Test-Path $venvPy)) {
     Write-Host "[3/5] Reusing existing virtual environment." -ForegroundColor Green
 }
 
-# 4. Detect NVIDIA GPU and install optimized PyTorch + VelvetVoice + Velvi
-$hasNvidia = $false
+# 4. Use the same tested Windows packages and verified models as the native installer.
+if (-not (Test-Path $venvPy)) { throw "Python environment creation failed." }
+Write-Host "[4/5] Installing reader packages..." -ForegroundColor Cyan
+& $uvPath pip install --python $venvPy --no-deps --require-hashes -r (Join-Path $installDir "installer\windows.lock")
+if ($LASTEXITCODE -ne 0) { throw "Package installation failed." }
+& $uvPath pip install --python $venvPy --no-deps -e $installDir
+if ($LASTEXITCODE -ne 0) { throw "Velvi installation failed." }
+Push-Location $installDir
 try {
-    $smi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
-    if ($smi) {
-        & nvidia-smi -L | Out-Null
-        if ($LASTEXITCODE -eq 0) { $hasNvidia = $true }
-    }
-} catch {
-    $hasNvidia = $false
+    & $venvPy -X utf8 -u -m installer.prepare
+    if ($LASTEXITCODE -ne 0) { throw "Model preparation failed." }
+} finally {
+    Pop-Location
 }
-
-if ($hasNvidia) {
-    Write-Host "[4/5] NVIDIA GPU detected — installing CUDA-accelerated normalizer runtime..." -ForegroundColor Cyan
-    & $uvPath pip install --python $venvPy torch torchaudio --index-url https://download.pytorch.org/whl/cu128
-} else {
-    Write-Host "[4/5] No NVIDIA GPU detected — installing lightweight CPU runtime..." -ForegroundColor Cyan
-    & $uvPath pip install --python $venvPy torch torchaudio --index-url https://download.pytorch.org/whl/cpu
-}
-
-Write-Host "      Installing Velvi and dependencies..." -ForegroundColor Yellow
-& $uvPath pip install --python $venvPy -e $installDir
 
 # 5. Create Desktop shortcut & register Windows startup
 $launcher = Join-Path $installDir "launch_velvi.pyw"
@@ -102,8 +96,8 @@ Set-ItemProperty -Path $runKey -Name "Velvi" -Value "`"$venvPyw`" `"$launcher`""
 
 Write-Host "[5/5] Created Desktop shortcut and enabled Windows startup." -ForegroundColor Green
 Write-Host ""
-Write-Host "  Launching Velvi! (First run downloads ~490 MB of local VelvetVoice models.)" -ForegroundColor Cyan
-Write-Host "  Controls:  F6 = Read selected text / Stop   |   F5 = Pause / Resume" -ForegroundColor White
+Write-Host "  Launching Velvi!" -ForegroundColor Cyan
+Write-Host "  Controls:  MB5 = Read selected text / Stop   |   MB4 = Pause / Resume" -ForegroundColor White
 Write-Host "  Settings:  Right-click the Velvi blue tray icon." -ForegroundColor White
 Write-Host ""
 

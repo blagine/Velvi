@@ -13,9 +13,11 @@ import math
 import re
 import time
 
+import numpy as np
 from PySide6.QtCore import QPointF, QRectF
 from PySide6.QtGui import QGuiApplication, QImage
 
+from .text_capture import INPUT, MOUSEINPUT
 from .text_segments import TextSegment
 from .win_hooks import VELVI_INJECTED_TAG
 
@@ -39,26 +41,6 @@ class _RECT(ctypes.Structure):
     ]
 
 
-class _MOUSEINPUT(ctypes.Structure):
-    _fields_ = [
-        ("dx", wintypes.LONG),
-        ("dy", wintypes.LONG),
-        ("mouseData", wintypes.DWORD),
-        ("dwFlags", wintypes.DWORD),
-        ("time", wintypes.DWORD),
-        ("dwExtraInfo", ctypes.c_size_t),
-    ]
-
-
-class _INPUT_UNION(ctypes.Union):
-    _fields_ = [("mi", _MOUSEINPUT)]
-
-
-class _INPUT(ctypes.Structure):
-    _anonymous_ = ("u",)
-    _fields_ = [("type", wintypes.DWORD), ("u", _INPUT_UNION)]
-
-
 user32.GetForegroundWindow.restype = wintypes.HWND
 user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
 user32.GetAncestor.restype = wintypes.HWND
@@ -70,8 +52,6 @@ user32.IsIconic.argtypes = [wintypes.HWND]
 user32.IsIconic.restype = wintypes.BOOL
 user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(_RECT)]
 user32.GetWindowRect.restype = wintypes.BOOL
-user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
-user32.SendInput.restype = wintypes.UINT
 dwmapi.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
 dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
 
@@ -146,10 +126,10 @@ def get_window_logical_rect(hwnd: int) -> tuple[QRectF, float, tuple[float, floa
     for s in QGuiApplication.screens():
         sg = s.geometry()
         dpr = float(s.devicePixelRatio() or 1.0)
-        left_p = sg.x() * dpr
-        top_p = sg.y() * dpr
-        right_p = (sg.x() + sg.width()) * dpr
-        bottom_p = (sg.y() + sg.height()) * dpr
+        left_p = sg.x()
+        top_p = sg.y()
+        right_p = left_p + sg.width() * dpr
+        bottom_p = top_p + sg.height() * dpr
         if left_p <= pcx <= right_p and top_p <= pcy <= bottom_p:
             chosen = s
             break
@@ -162,10 +142,11 @@ def get_window_logical_rect(hwnd: int) -> tuple[QRectF, float, tuple[float, floa
 
     dpr = float(chosen.devicePixelRatio() or 1.0)
     sg = chosen.geometry()
-    lx = rect.left / dpr
-    ly = rect.top / dpr
-    lr = rect.right / dpr
-    lb = rect.bottom / dpr
+    # Windows keeps monitor origins in native pixels even when Qt scales their sizes.
+    lx = sg.x() + (rect.left - sg.x()) / dpr
+    ly = sg.y() + (rect.top - sg.y()) / dpr
+    lr = lx + pw / dpr
+    lb = ly + ph / dpr
     # Clip to screen bounds so off-monitor overhang doesn't break grabWindow
     cx0 = max(float(sg.left()), lx)
     cy0 = max(float(sg.top()), ly)
@@ -173,7 +154,7 @@ def get_window_logical_rect(hwnd: int) -> tuple[QRectF, float, tuple[float, floa
     cy1 = min(float(sg.bottom() + 1), lb)
     if cx1 - cx0 < 30 or cy1 - cy0 < 30:
         return None
-    return QRectF(cx0, cy0, cx1 - cx0, cy1 - cy0), dpr, (cx0 * dpr, cy0 * dpr)
+    return QRectF(cx0, cy0, cx1 - cx0, cy1 - cy0), dpr, (max(rect.left, sg.x()), max(rect.top, sg.y()))
 
 
 def capture_window_image(hwnd: int) -> tuple[bytes, int, int, QRectF, float, tuple[float, float]] | None:
@@ -215,6 +196,25 @@ def _get_ocr_engine():
     return _OCR_ENGINE
 
 
+def _improve_selection_contrast(raw: bytes, width: int, height: int) -> bytes:
+    """Keep white glyphs legible against saturated blue Windows selections."""
+    pixels = np.frombuffer(raw, np.uint8).reshape(height, width, 4)
+
+    def dark_blue(image):
+        blue, green, red = (image[:, :, i] for i in range(3))
+        return (red < 125) & (blue > green) & (blue > red.astype(np.int16) + 35)
+
+    # Avoid a full-frame copy on pages without a blue selection. Light blue
+    # selections with dark text already have good contrast and stay untouched.
+    if np.count_nonzero(dark_blue(pixels[::8, ::8])) < 8:
+        return raw
+    mask = dark_blue(pixels)
+    adjusted = pixels.copy()
+    for channel in (0, 1):
+        np.copyto(adjusted[:, :, channel], pixels[:, :, 2], where=mask)
+    return adjusted.tobytes()
+
+
 def ocr_image_to_words(
     raw_bgra: bytes,
     img_w: int,
@@ -234,7 +234,7 @@ def ocr_image_to_words(
 
     async def _run():
         writer = DataWriter()
-        writer.write_bytes(raw_bgra)
+        writer.write_bytes(_improve_selection_contrast(raw_bgra, img_w, img_h))
         buf = writer.detach_buffer()
         sb = SoftwareBitmap.create_copy_from_buffer(
             buf,
@@ -296,11 +296,13 @@ def align_segments_to_ocr_words(
 ) -> LocateResult:
     """Align full/partial passage segments onto visible OCR word rects using seed-and-extend."""
     flat: list[tuple[int, int, int, str]] = []
+    source_index = 0
     for seg in segments:
         for wi, w in enumerate(seg.words):
             norm = normalize_token(w.text)
             if norm:
-                flat.append((len(flat), seg.index, wi, norm))
+                flat.append((source_index, seg.index, wi, norm))
+            source_index += 1
 
     if not flat or not ocr_words:
         return LocateResult({}, {}, None, None, host_rect, elapsed_ms)
@@ -309,56 +311,28 @@ def align_segments_to_ocr_words(
     for oi, ow in enumerate(ocr_words):
         inv[ow.norm].append(oi)
 
-    # 1. Diagonal band voting: d = oi - fi (grouped in bins of width 4)
-    bin_votes: dict[int, list[tuple[int, int]]] = defaultdict(list)
-    for fi, _si, _wi, fnorm in flat:
-        matches = inv.get(fnorm)
-        if not matches:
-            continue
-        # Avoid flooding votes on super-common single words like "the"
-        if len(matches) > 12:
+    # Vote on exact diagonals so even adjacent copies of a short phrase
+    # can compete independently. fi is the compact index into flat, not
+    # the original display index (which also counts skipped punctuation).
+    votes: dict[int, list[tuple[int, int]]] = defaultdict(list)
+    for fi, (_, _, _, norm) in enumerate(flat):
+        matches = inv.get(norm, [])
+        if len(matches) > 12 and len(flat) > 12:
             continue
         for oi in matches:
-            b = (oi - fi) // 4
-            bin_votes[b].append((fi, oi))
+            votes[oi - fi].append((fi, oi))
 
-    # Also allow nearby exact matches if nothing passed the common-word filter
-    if not bin_votes:
-        for fi, _si, _wi, fnorm in flat:
-            for oi in inv.get(fnorm, []):
-                b = (oi - fi) // 4
-                bin_votes[b].append((fi, oi))
-
-    if not bin_votes:
-        return LocateResult({}, {}, None, None, host_rect, elapsed_ms)
-
-    # Merge adjacent diagonal bins into candidate clusters
-    sorted_bins = sorted(bin_votes.items(), key=lambda kv: len(kv[1]), reverse=True)[:10]
     candidate_anchors: list[tuple[float, int, int]] = []
-
-    for b, pairs in sorted_bins:
-        # Take median pair inside bin and neighboring bins
-        merged = list(pairs)
-        for nb in (b - 1, b + 1):
-            if nb in bin_votes:
-                merged.extend(bin_votes[nb])
-        unique_fi = {fi for fi, _ in merged}
-        unique_oi = {oi for _, oi in merged}
-        if not unique_fi:
-            continue
-        # Pick representative anchor pair near middle
-        merged.sort(key=lambda p: p[0])
-        seed_fi, seed_oi = merged[len(merged) // 2]
-
-        # Score: prioritize unique token hits, softly break ties by cursor_hint / expected_flat_idx
-        score = float(min(len(unique_fi), len(unique_oi)))
+    for diagonal, pairs in votes.items():
+        seed_fi, seed_oi = pairs[len(pairs) // 2]
+        # Neighboring diagonals support the anchor when OCR dropped a token.
+        score = len(pairs) + 0.25 * sum(len(votes.get(diagonal + d, ())) for d in (-2, -1, 1, 2))
         if cursor_hint is not None:
             rect = ocr_words[seed_oi].rect
-            dist = math.hypot(rect.center().x() - cursor_hint.x(), rect.center().y() - cursor_hint.y())
-            score += max(0.0, 2.2 - dist / 260.0)
+            score += 1 / (1 + (rect.center() - cursor_hint).manhattanLength() / 100)
         if expected_flat_idx is not None:
-            fdist = abs(seed_fi - expected_flat_idx)
-            score += max(0.0, 1.5 - fdist / 40.0)
+            distance = abs(flat[seed_fi][0] - expected_flat_idx)
+            score += 1 / (1 + distance)
         candidate_anchors.append((score, seed_fi, seed_oi))
 
     candidate_anchors.sort(key=lambda x: x[0], reverse=True)
@@ -372,9 +346,11 @@ def align_segments_to_ocr_words(
     for _cand_score, seed_fi, seed_oi in candidate_anchors[:4]:
         mapping, phys_map, flat_idxs, score = _extend_anchor(flat, ocr_words, seed_fi, seed_oi)
         if cursor_hint is not None and flat_idxs:
-            mid_rect = next(iter(mapping.values()))
-            dist = math.hypot(mid_rect.center().x() - cursor_hint.x(), mid_rect.center().y() - cursor_hint.y())
-            score += max(0.0, 1.8 - dist / 320.0)
+            distance = min((r.center() - cursor_hint).manhattanLength() for r in mapping.values())
+            score += 0.8 / (1.0 + distance / 80.0)
+        if expected_flat_idx is not None and flat_idxs:
+            distance = min(abs(i - expected_flat_idx) for i in flat_idxs)
+            score += 0.6 / (1.0 + distance)
         if score > best_score:
             best_score = score
             best_mapping = mapping
@@ -437,14 +413,15 @@ def _extend_anchor(
                 if not (0 <= cand_oi < n_o):
                     break
                 ow = ocr_words[cand_oi]
-                m = _tokens_match(fnorm, ow.norm)
+                # A fuzzy match several words away is rarely the selected word.
+                m = _tokens_match(fnorm, ow.norm) if d_o == 0 or ow.norm == fnorm else 0.0
                 if m > best_m:
                     best_m = m
                     best_span = (cand_oi, cand_oi)
                 nxt_oi = cand_oi + step
                 if 0 <= nxt_oi < n_o and ocr_words[nxt_oi].line_idx == ow.line_idx:
                     merged = (ow.norm + ocr_words[nxt_oi].norm) if step > 0 else (ocr_words[nxt_oi].norm + ow.norm)
-                    mm = _tokens_match(fnorm, merged)
+                    mm = float(fnorm == merged)
                     if mm > best_m + 0.05:
                         best_m = mm
                         best_span = (min(cand_oi, nxt_oi), max(cand_oi, nxt_oi))
@@ -478,7 +455,7 @@ def _extend_anchor(
         _, si, wi, _ = flat[fi]
         word_rects[(si, wi)] = rect
         word_phys[(si, wi)] = phys
-        flat_idxs.append(fi)
+        flat_idxs.append(flat[fi][0])
     return word_rects, word_phys, flat_idxs, total_score
 
 
@@ -497,15 +474,14 @@ def locate_segments_in_image(
     """End-to-end OCR + sequence alignment worker (safe to run on a background thread)."""
     t0 = time.perf_counter()
     ocr_words = ocr_image_to_words(raw_bgra, img_w, img_h, host_rect, dpr, phys_origin=phys_origin)
-    dt_ms = (time.perf_counter() - t0) * 1000.0
     res = align_segments_to_ocr_words(
         segments,
         ocr_words,
         host_rect,
         cursor_hint=cursor_hint,
         expected_flat_idx=expected_flat_idx,
-        elapsed_ms=dt_ms,
     )
+    res.elapsed_ms = (time.perf_counter() - t0) * 1000.0
     log.debug(
         "Located %d/%d words in %.1f ms (ocr=%d words, flat=[%s..%s])",
         len(res.word_rects),
@@ -524,9 +500,12 @@ def send_smooth_scroll(hwnd: int, host_rect: QRectF, delta_wheel: int, cursor_lo
         return False
     if not host_rect.contains(cursor_logical):
         return False
-    inp = _INPUT()
+    # Never turn a follow event into zoom, horizontal scroll or a drag.
+    if any(user32.GetAsyncKeyState(key) & 0x8000 for key in (1, 16, 17, 18)):
+        return False
+    inp = INPUT()
     inp.type = INPUT_MOUSE
-    inp.mi = _MOUSEINPUT(
+    inp.mi = MOUSEINPUT(
         dx=0,
         dy=0,
         mouseData=ctypes.c_uint32(delta_wheel).value,
@@ -534,5 +513,5 @@ def send_smooth_scroll(hwnd: int, host_rect: QRectF, delta_wheel: int, cursor_lo
         time=0,
         dwExtraInfo=VELVI_INJECTED_TAG,
     )
-    sent = user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
+    sent = user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
     return sent == 1

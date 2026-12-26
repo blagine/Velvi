@@ -9,6 +9,8 @@ from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
+from .word_tint import paint_word_tint
+
 if sys.platform == "win32":
     _user32 = ctypes.windll.user32
     _GWL_EXSTYLE = -20
@@ -48,6 +50,7 @@ def _merge_line_rects(rects: list[QRectF]) -> list[QRectF]:
 
     merged: list[QRectF] = []
     for line in lines:
+        line.sort(key=lambda r: r.left())
         u = QRectF(line[0])
         for r in line[1:]:
             # Only merge horizontally adjacent words on the same line (small/medium gap)
@@ -84,7 +87,7 @@ class InPlaceHighlightOverlay(QWidget):
         self._active_word: int = -1
         self._hovered_key: tuple[int, int] | None = None
 
-        # Smoothly animated active word pill rect (in overlay-local coordinates)
+        # Smoothly animated active word rect (in overlay-local coordinates)
         self._anim_rect: QRectF | None = None
         self._target_rect: QRectF | None = None
 
@@ -153,22 +156,23 @@ class InPlaceHighlightOverlay(QWidget):
         raw = self._word_rects.get((self._active_seg, self._active_word))
         if raw is None:
             self._target_rect = None
-            if snap:
-                self._anim_rect = None
+            self._anim_rect = None
             return
-        loc = self._to_local(raw).adjusted(-4.0, -2.5, 4.0, 2.5)
+        loc = self._to_local(raw)
         self._target_rect = loc
         if snap or self._anim_rect is None:
             self._anim_rect = QRectF(loc)
         else:
             # If jumping to a completely different line, snap cleanly instead of flying across the screen
-            if abs(loc.center().y() - self._anim_rect.center().y()) > loc.height() * 1.4:
+            if (abs(loc.center().y() - self._anim_rect.center().y()) > loc.height() * 0.55
+                    or loc.left() < self._anim_rect.left()
+                    or loc.left() > self._anim_rect.right() + loc.height()):
                 self._anim_rect = QRectF(loc)
 
     def tick(self, dt: float = 0.016) -> None:
         if self._mode != "word" or self._target_rect is None or self._anim_rect is None:
             return
-        ease = min(1.0, dt * 20.0)
+        ease = min(1.0, dt * 46.0)
         cur = self._anim_rect
         tgt = self._target_rect
         nx = cur.x() + (tgt.x() - cur.x()) * ease
@@ -202,23 +206,10 @@ class InPlaceHighlightOverlay(QWidget):
                     p.setBrush(QColor(28, 148, 255, 58))
                     p.drawRoundedRect(loc, 5.5, 5.5)
 
-        # 2. Hover-to-seek confirmation outline (directly over real on-screen word)
-        if self._hovered_key is not None and self._hovered_key in self._word_rects:
-            hr = self._to_local(self._word_rects[self._hovered_key]).adjusted(-4.5, -3.0, 4.5, 3.0)
-            p.setPen(QPen(QColor(135, 212, 255, 225), 1.6))
-            p.setBrush(QColor(56, 165, 245, 52))
-            p.drawRoundedRect(hr, 5.5, 5.5)
-
-        # 3. Active word glowing pill (smoothly glides across words)
-        if self._mode == "word" and self._anim_rect is not None:
-            r = self._anim_rect
-            # Soft outer halo
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(24, 144, 255, 42))
-            p.drawRoundedRect(r.adjusted(-3.0, -2.0, 3.0, 2.0), 7.5, 7.5)
-            # Crisp main pill
-            p.setPen(QPen(QColor(92, 192, 255, 232), 1.6))
-            p.setBrush(QColor(28, 148, 255, 92))
-            p.drawRoundedRect(r, 5.5, 5.5)
+        active = (self._active_seg, self._active_word) if self._mode == "word" else None
+        if self._hovered_key != active and self._hovered_key in self._word_rects:
+            paint_word_tint(p, self._to_local(self._word_rects[self._hovered_key]), hover=True)
+        if active is not None and self._anim_rect is not None:
+            paint_word_tint(p, self._anim_rect)
 
         p.end()
