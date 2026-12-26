@@ -17,11 +17,13 @@ Windows 10 &amp; 11 · 48 kHz speech · Offline reading after setup
 
 [Get started](#get-started) &nbsp; · &nbsp; [Player controls](#player-controls) &nbsp; · &nbsp; [Settings tour](#settings-tour) &nbsp; · &nbsp; [Release notes](https://github.com/blagine/Velvi/releases/tag/v1.4.0)
 
-<img src="assets/velvi.gif" width="100%" alt="Velvi reads two sentences from its release notes. The ring unfolds into a seek bar. Highlighting pauses during a scroll and resumes on the current word.">
-
-[**Hear Alba read these release notes**](https://github.com/blagine/Velvi/releases/download/v1.4.0/velvi-demo.mp4) · 6-second MP4 &nbsp; | &nbsp; [Still image](assets/reading.png)
+**Hear Alba read along** · Press play and unmute the video to hear her voice.
 
 </div>
+
+https://github.com/user-attachments/assets/6e942236-ce4f-4365-8e09-040704af7cfb
+
+<p align="center"><a href="https://github.com/blagine/Velvi/releases/download/v1.4.0/velvi-demo.mp4">Download the demo</a> · 6 seconds · 60 fps · <a href="assets/reading.png">Still image</a></p>
 
 ## Get started
 
