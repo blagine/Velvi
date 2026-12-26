@@ -174,6 +174,16 @@ def test_global_input_hook_matching_swallow_and_capture():
 # ---------------- 3. Audio player (no hardware output required for state/stretch tests) ----------------
 
 
+def test_earcon_player_nonblocking():
+    from velvi.audio_player import EarconPlayer
+
+    earcons = EarconPlayer(enabled=True)
+    earcons.play_start()
+    time.sleep(0.05)
+    earcons.play_stop()
+    time.sleep(0.05)
+
+
 def test_audio_player_speed_seek_pause_and_visualizer():
     needed: list[int] = []
     player = SegmentAudioPlayer(

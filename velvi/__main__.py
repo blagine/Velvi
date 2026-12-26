@@ -7,6 +7,7 @@ from logging.handlers import RotatingFileHandler
 import os
 import signal
 import sys
+import threading
 
 # Under pythonw.exe on Windows, stdout/stderr are None; libraries like tqdm/transformers
 # or print() calls will crash unless routed to os.devnull.
@@ -41,6 +42,21 @@ def _configure_logging() -> None:
 def main() -> int:
     _configure_logging()
     log = logging.getLogger("velvi")
+
+    def _sys_excepthook(exc_type, exc_value, exc_tb) -> None:
+        if issubclass(exc_type, KeyboardInterrupt):
+            return
+        log.error("Uncaught exception:", exc_info=(exc_type, exc_value, exc_tb))
+
+    def _thread_excepthook(args: threading.ExceptHookArgs) -> None:
+        log.error(
+            "Uncaught thread exception in %s:",
+            getattr(args.thread, "name", "unknown"),
+            exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+        )
+
+    sys.excepthook = _sys_excepthook
+    threading.excepthook = _thread_excepthook
 
     guard = SingleInstanceGuard()
     if not guard.acquire():

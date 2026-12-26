@@ -61,13 +61,23 @@ class EarconPlayer:
         self._start_wav = _synthesize_chime_wav([(523.25, 0.0, 0.09), (659.25, 0.06, 0.13)], gain=0.18)
         self._stop_wav = _synthesize_chime_wav([(493.88, 0.0, 0.08), (392.0, 0.05, 0.11)], gain=0.14)
 
+    def _play_async(self, wav_bytes: bytes) -> None:
+        if not self.enabled or winsound is None:
+            return
+
+        def _worker() -> None:
+            try:
+                winsound.PlaySound(wav_bytes, winsound.SND_MEMORY)
+            except Exception as exc:
+                log.warning("Earcon playback skipped: %s", exc)
+
+        threading.Thread(target=_worker, name="VelviEarcon", daemon=True).start()
+
     def play_start(self) -> None:
-        if self.enabled and winsound is not None:
-            winsound.PlaySound(self._start_wav, winsound.SND_MEMORY | winsound.SND_ASYNC)
+        self._play_async(self._start_wav)
 
     def play_stop(self) -> None:
-        if self.enabled and winsound is not None:
-            winsound.PlaySound(self._stop_wav, winsound.SND_MEMORY | winsound.SND_ASYNC)
+        self._play_async(self._stop_wav)
 
 
 class SegmentAudioPlayer:
